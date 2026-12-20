@@ -1,0 +1,5 @@
+# Chaves do dono, convites, perfis e as campanhas de cada perfil: nunca vão para o GitHub
+/dados/
+__pycache__/
+*.pyc
+*.log

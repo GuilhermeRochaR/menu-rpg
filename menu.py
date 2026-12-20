@@ -1,0 +1,952 @@
+#!/usr/bin/env python3
+"""
+Menu principal das mesas de RPG: um só servidor e um só link para jogar qualquer um dos jogos.
+
+Uso (na pasta RPG, ou dois cliques em "Menu.bat"):
+  py -3.12 Menu/menu.py                 # abre o menu no navegador e o link público (túnel do Cloudflare)
+  py -3.12 Menu/menu.py --sem-tunel     # sem link público (só neste PC)
+  py -3.12 Menu/menu.py --sem-navegador # não abre o navegador
+  py -3.12 Menu/menu.py --rede          # aceita também a rede local (LAN/Tailscale)
+
+Como funciona:
+  - O menu mostra os jogos (as pastas da pasta RPG que têm ferramentas/interface.py). Escolher um abre a mesa dele em
+    segundo plano (a interface.py de sempre, numa porta interna) e a página da mesa aparece em /m/<id>/. O botão
+    "☰ Jogos" da mesa volta ao menu; a mesa continua aberta até alguém clicar em "Fechar" no menu.
+  - Perfis: o DONO (quem roda o menu; no próprio PC é sempre ele) usa as campanhas e fichas de sempre, das pastas de
+    cada mesa. Os amigos entram pelo LINK DE CONVITE: cada um escolhe um nome e ganha um perfil só dele, com um link
+    pessoal. As campanhas e fichas de um perfil ficam em Menu/dados/perfis/<perfil>/<Mesa>/, neste PC, e ninguém
+    mais as vê. Quem abre uma mesa é o anfitrião dela: só ele vê as campanhas, cria, carrega e convida (o convite da
+    mesa em grupo leva os amigos dele direto para a mesa, em /m/<id>/, com a senha).
+  - A IA (o plano do Claude, as chaves, o modelo) é sempre a do dono; a música do PC só toca nas mesas do dono.
+Os dados do menu (chaves e perfis) ficam em Menu/dados/menu.json: não compartilhe.
+"""
+import atexit
+import hashlib
+import http.client
+import json
+import os
+import pathlib
+import re
+import secrets
+import shutil
+import socket
+import subprocess
+import sys
+import threading
+import time
+import unicodedata
+import urllib.parse
+import urllib.request
+import webbrowser
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+AQUI = pathlib.Path(__file__).resolve().parent           # RPG/Menu
+RPG = pathlib.Path(os.environ.get("MENU_RPG") or AQUI.parent)   # a pasta com as mesas (outra só nos testes)
+DADOS = pathlib.Path(os.environ.get("MENU_DADOS") or AQUI / "dados")
+ARQ = DADOS / "menu.json"
+PERFIS = DADOS / "perfis"
+LIXEIRA = DADOS / "lixeira"
+PAGINA = AQUI / "menu.html"
+PORTA = int(os.environ.get("MENU_PORTA") or 8760)
+DONO = "dono"                                            # o id do perfil do dono
+ORDEM = ("Vampiro", "Lobisomem", "Cthulhu", "MightyBlade", "DnD", "Edital", "EventosFinais")
+FLAGS = 0x08000000 if os.name == "nt" else 0              # CREATE_NO_WINDOW: as mesas rodam sem janela própria
+MAX_CORPO = 60 * 1024 * 1024                              # áudio do 🎤 pode ser grande
+
+trava = threading.RLock()
+abrindo = {}                 # (perfil, mesa) -> threading.Event: alguém já está abrindo esta mesa
+mesas_abertas = {}           # (perfil, mesa) -> {"proc", "porta", "chave", "rota", "desde"}
+tunel = {"url": "", "proc": None, "estado": "", "manter": True}
+REDE = False
+
+
+# ---------------------------------------------------------------- dados do menu (chaves e perfis)
+
+def ler_estado():
+    try:
+        d = json.loads(ARQ.read_text(encoding="utf-8"))
+        if not isinstance(d, dict):
+            d = {}
+    except (OSError, ValueError):
+        d = {}
+    mudou = False
+    for k in ("chave_dono", "chave_convite"):
+        if not d.get(k):
+            d[k] = secrets.token_urlsafe(18)
+            mudou = True
+    d.setdefault("perfis", {})
+    d.setdefault("rotas", {})
+    if mudou:
+        gravar_estado(d)
+    return d
+
+
+def gravar_estado(d):
+    DADOS.mkdir(parents=True, exist_ok=True)
+    tmp = ARQ.with_suffix(".tmp")
+    tmp.write_text(json.dumps(d, ensure_ascii=False, indent=1), encoding="utf-8")
+    os.replace(tmp, ARQ)
+
+
+def normalizar(s):
+    s = unicodedata.normalize("NFD", str(s or "")).encode("ascii", "ignore").decode()
+    return re.sub(r"\s+", " ", s).strip().lower()
+
+
+def nome_do_perfil(pid, estado=None):
+    if pid == DONO:
+        return "Dono da mesa"
+    return ((estado or ler_estado())["perfis"].get(pid) or {}).get("nome", pid)
+
+
+def segredo_do_perfil(pid, estado):
+    return estado["chave_dono"] if pid == DONO else (estado["perfis"].get(pid) or {}).get("segredo", "")
+
+
+def perfil_do_segredo(segredo, estado):
+    if not segredo:
+        return None
+    if secrets.compare_digest(segredo, estado["chave_dono"]):
+        return DONO
+    for pid, p in estado["perfis"].items():
+        if p.get("segredo") and secrets.compare_digest(segredo, p["segredo"]):
+            return pid
+    return None
+
+
+def criar_perfil(nome, convite):
+    """Um amigo entrou pelo link de convite e escolheu um nome. Devolve (id, segredo, erro)."""
+    with trava:
+        estado = ler_estado()
+        if not convite or not secrets.compare_digest(str(convite), estado["chave_convite"]):
+            return "", "", "Este link de convite não vale mais. Peça um novo ao dono da mesa."
+        nome = re.sub(r"[\[\]\n\r:|<>\"'`/\\]", "", str(nome or "")).strip()[:30]
+        if len(nome) < 2:
+            return "", "", "Escreva o seu nome (pelo menos 2 letras)."
+        if normalizar(nome) in (normalizar(p.get("nome")) for p in estado["perfis"].values()) or \
+                normalizar(nome) in ("dono", "dono da mesa"):
+            return "", "", ("Já existe um perfil com esse nome. Se é você, abra o menu pelo seu link pessoal "
+                            "(o dono da mesa pode mandá-lo de novo). Se não, escolha outro nome.")
+        base = re.sub(r"[^a-z0-9]+", "-", normalizar(nome)).strip("-")[:24] or "perfil"
+        pid, n = base, 2
+        while pid in estado["perfis"] or pid == DONO or (PERFIS / pid).exists():
+            pid, n = f"{base}-{n}", n + 1
+        segredo = secrets.token_urlsafe(18)
+        estado["perfis"][pid] = {"nome": nome, "segredo": segredo, "criado": time.strftime("%Y-%m-%d %H:%M"),
+                                 "visto": time.strftime("%Y-%m-%d %H:%M")}
+        gravar_estado(estado)
+    return pid, segredo, ""
+
+
+def remover_perfil(pid):
+    """O dono tirou o acesso de um amigo: as mesas dele fecham e a pasta dele vai para Menu/dados/lixeira."""
+    if pid == DONO:
+        return "O perfil do dono não pode ser removido."
+    for (p, m) in list(mesas_abertas):
+        if p == pid:
+            fechar_mesa(p, m)
+    with trava:
+        estado = ler_estado()
+        if estado["perfis"].pop(pid, None) is None:
+            return "Perfil não encontrado."
+        estado["rotas"] = {k: v for k, v in estado["rotas"].items() if not k.startswith(pid + "|")}
+        gravar_estado(estado)
+    pasta = PERFIS / pid
+    if pasta.exists():
+        LIXEIRA.mkdir(parents=True, exist_ok=True)
+        shutil.move(str(pasta), str(LIXEIRA / f"{time.strftime('%Y-%m-%d_%H%M%S')}-{pid}"))
+    return ""
+
+
+def rota_de(pid, mesa):
+    """O endereço da mesa de um perfil (/m/<rota>/): fixo, para os convites e os favoritos continuarem valendo."""
+    with trava:
+        estado = ler_estado()
+        k = f"{pid}|{mesa}"
+        if k not in estado["rotas"]:
+            estado["rotas"][k] = secrets.token_urlsafe(9).replace("-", "x").replace("_", "y")
+            gravar_estado(estado)
+        return estado["rotas"][k]
+
+
+def dono_da_rota(rota):
+    for k, v in ler_estado()["rotas"].items():
+        if secrets.compare_digest(v, rota):
+            pid, _, mesa = k.partition("|")
+            return pid, mesa
+    return None, None
+
+
+# ---------------------------------------------------------------- os jogos (pastas com uma mesa)
+
+def _campo(texto, nome):
+    m = re.search(rf'^{nome}\s*=\s*"([^"]*)"', texto, re.M)
+    return m.group(1) if m else ""
+
+
+def _cor(css, var, padrao):
+    m = re.search(rf"--{var}\s*:\s*(#[0-9a-fA-F]{{3,8}})", css)
+    return m.group(1) if m else padrao
+
+
+def listar_mesas():
+    saida = []
+    for p in sorted(RPG.iterdir(), key=lambda p: (ORDEM.index(p.name) if p.name in ORDEM else 99, p.name)):
+        if not (p / "ferramentas" / "interface.py").exists() or not (p / "ferramentas" / "sistema.py").exists():
+            continue
+        try:
+            sis = (p / "ferramentas" / "sistema.py").read_text(encoding="utf-8")
+        except OSError:
+            continue
+        try:
+            css = (p / "ferramentas" / "sistema.css").read_text(encoding="utf-8")
+        except OSError:
+            css = ""
+        porta = re.search(r"^PORTA\s*=\s*(\d+)", sis, re.M)
+        saida.append({"id": p.name, "nome": _campo(sis, "NOME") or p.name,
+                      "completo": _campo(sis, "NOME_COMPLETO") or _campo(sis, "NOME") or p.name,
+                      "porta_propria": int(porta.group(1)) if porta else 0,
+                      "cor": _cor(css, "sangue-vivo", "#a33"), "cor2": _cor(css, "ouro", "#c9a45c"),
+                      "fundo": _cor(css, "painel", "#151515"), "fonte": (re.search(r'--titulo\s*:\s*([^;]+);', css)
+                                                                      or [None, "Georgia, serif"])[1]})
+    return saida
+
+
+def mesa_por_id(mesa):
+    return next((m for m in listar_mesas() if m["id"] == mesa), None)
+
+
+# ---------------------------------------------------------------- abrir e fechar a mesa de um perfil
+
+def _trabalho_windows():
+    """Um "job" do Windows que fecha as mesas junto com o menu, até se o menu for encerrado à força."""
+    if os.name != "nt":
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.CreateJobObjectW.restype = wintypes.HANDLE
+        k32.OpenProcess.restype = wintypes.HANDLE
+        job = k32.CreateJobObjectW(None, None)
+
+        class Basico(ctypes.Structure):
+            _fields_ = [("a", ctypes.c_int64), ("b", ctypes.c_int64), ("LimitFlags", wintypes.DWORD),
+                        ("c", ctypes.c_size_t), ("d", ctypes.c_size_t), ("e", wintypes.DWORD),
+                        ("f", ctypes.c_size_t), ("g", wintypes.DWORD), ("h", wintypes.DWORD)]
+
+        class Estendido(ctypes.Structure):
+            _fields_ = [("Basico", Basico), ("io", ctypes.c_uint64 * 6), ("i", ctypes.c_size_t * 4)]
+        info = Estendido()
+        info.Basico.LimitFlags = 0x2000                       # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        if not k32.SetInformationJobObject(wintypes.HANDLE(job), 9, ctypes.byref(info), ctypes.sizeof(info)):
+            return None
+        return job, k32
+    except Exception:
+        return None
+
+
+TRABALHO = None
+
+
+def prender_ao_menu(proc):
+    global TRABALHO
+    if TRABALHO is None:
+        TRABALHO = _trabalho_windows() or False
+    if not TRABALHO:
+        return
+    try:
+        from ctypes import wintypes
+        job, k32 = TRABALHO
+        h = k32.OpenProcess(0x0101, False, proc.pid)          # PROCESS_SET_QUOTA | PROCESS_TERMINATE
+        if h:
+            k32.AssignProcessToJobObject(wintypes.HANDLE(job), wintypes.HANDLE(h))
+            k32.CloseHandle(wintypes.HANDLE(h))
+    except Exception:
+        pass
+
+
+def porta_livre():
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def responde(porta, timeout=1.0):
+    try:
+        c = http.client.HTTPConnection("127.0.0.1", porta, timeout=timeout)
+        c.request("GET", "/api/modo")
+        r = c.getresponse()
+        d = json.loads(r.read() or b"{}")
+        c.close()
+        return d if r.status == 200 else None
+    except (OSError, ValueError, http.client.HTTPException):
+        return None
+
+
+def ligar(link, alvo):
+    """link vira um atalho para a pasta alvo (junção no Windows: não precisa ser administrador)."""
+    if link.is_symlink() or link.exists():
+        try:
+            if link.resolve() == alvo.resolve():
+                return
+        except OSError:
+            pass
+        if link.is_dir() and not link.is_symlink() and not _e_juncao(link):
+            link.rename(link.with_name(f"{link.name}.antigo-{time.strftime('%Y%m%d-%H%M%S')}"))   # nunca apaga
+        else:
+            os.rmdir(link) if os.name == "nt" else link.unlink()
+    if os.name == "nt":
+        import _winapi
+        _winapi.CreateJunction(str(alvo), str(link))
+    else:
+        os.symlink(alvo, link, target_is_directory=True)
+
+
+def _e_juncao(p):
+    try:
+        return bool(os.path.isjunction(p))
+    except AttributeError:
+        return False
+
+
+def espelhar_arquivo(origem, destino):
+    """destino passa a ter o conteúdo de origem (link físico, sem gastar espaço; se não der, cópia)."""
+    try:
+        if destino.exists() and os.path.samefile(origem, destino):
+            return
+    except OSError:
+        pass
+    destino.unlink(missing_ok=True)
+    try:
+        os.link(origem, destino)
+    except OSError:
+        shutil.copy2(origem, destino)
+
+
+def preparar_pasta(pid, mesa):
+    """A pasta de um convidado para uma mesa: campanha e fichas próprias; o programa, as regras e o CLAUDE.md
+    são os da mesa (atalhos), para o Narrador achar tudo como numa mesa normal. Devolve a pasta."""
+    raiz = RPG / mesa
+    d = PERFIS / pid / mesa
+    (d / "personagens").mkdir(parents=True, exist_ok=True)
+    camp, modelo = d / "campanha", raiz / "modelos" / "campanha-em-branco"
+    if not (camp / "cronica.md").exists() and modelo.exists():
+        camp.mkdir(exist_ok=True)
+        for item in modelo.iterdir():
+            if item.name == "vozes.json":
+                continue
+            if item.is_dir():
+                shutil.copytree(item, camp / item.name, dirs_exist_ok=True, ignore=shutil.ignore_patterns(".gitkeep"))
+            elif not (camp / item.name).exists():
+                shutil.copy2(item, camp / item.name)
+    (camp / "sessoes").mkdir(parents=True, exist_ok=True)
+    ficha = raiz / "personagens" / "ficha-modelo.md"
+    if ficha.exists():
+        shutil.copy2(ficha, d / "personagens" / "ficha-modelo.md")
+    for nome in ("ferramentas", "modelos", ".claude"):
+        if (raiz / nome).is_dir():
+            ligar(d / nome, raiz / nome)
+    shutil.copy2(raiz / "CLAUDE.md", d / "CLAUDE.md")          # sempre a versão atual das instruções do Narrador
+    # regras: o livro e os resumos são os da mesa; as regras da casa (improvisos) são de cada perfil
+    regras = d / "regras"
+    if _e_juncao(regras) or regras.is_symlink():
+        os.rmdir(regras) if os.name == "nt" else regras.unlink()
+    regras.mkdir(exist_ok=True)
+    for f in (raiz / "regras").glob("*"):
+        if f.is_file() and f.name != "regras-da-casa.md":
+            espelhar_arquivo(f, regras / f.name)
+    casa = regras / "regras-da-casa.md"
+    if not casa.exists():
+        modelo_casa = raiz / "modelos" / "regras-da-casa.md"
+        if modelo_casa.exists():
+            shutil.copy2(modelo_casa, casa)
+    # configuração do convidado: só o que é dele (senha e chave do anfitrião); a IA vem sempre da do dono
+    cfg_arq = d / "config-interface.json"
+    try:
+        cfg = json.loads(cfg_arq.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        cfg = {"nova_conversa_ao_iniciar": True, "trilha_no_pc": False}
+    if not cfg.get("chave_anfitriao"):
+        cfg["chave_anfitriao"] = secrets.token_urlsafe(18)
+    cfg_arq.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+    return d
+
+
+def chave_da_mesa(pid, mesa):
+    """A chave do anfitrião da mesa (o menu a manda nos pedidos do dono da mesa). Gera se não existir."""
+    arq = (RPG / mesa / "ferramentas" / "config-interface.json") if pid == DONO else (PERFIS / pid / mesa / "config-interface.json")
+    try:
+        cfg = json.loads(arq.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        cfg = {}
+    if not cfg.get("chave_anfitriao"):
+        cfg["chave_anfitriao"] = secrets.token_urlsafe(18)
+        arq.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+    return cfg["chave_anfitriao"]
+
+
+def abrir_mesa(pid, mesa):
+    """Abre (se ainda não estiver aberta) a mesa `mesa` do perfil `pid`. Devolve (rota, erro)."""
+    info = mesa_por_id(mesa)
+    if not info:
+        return "", "Jogo não encontrado."
+    k = (pid, mesa)
+    while True:
+        with trava:
+            m = mesas_abertas.get(k)
+            if m and m["proc"].poll() is None:
+                return m["rota"], ""
+            ev = abrindo.get(k)
+            if not ev:
+                ev = abrindo[k] = threading.Event()
+                break
+        ev.wait(60)
+    try:
+        return _abrir(pid, mesa, info)
+    finally:
+        with trava:
+            abrindo.pop(k, None)
+        ev.set()
+
+
+def _abrir(pid, mesa, info):
+    raiz = RPG / mesa
+    if pid == DONO and info["porta_propria"] and responde(info["porta_propria"]):
+        return "", (f"A mesa de {info['nome']} já está aberta pelo atalho dela. Feche aquela janela (ela usa as "
+                    "mesmas campanhas) e tente de novo.")
+    env = dict(os.environ, MESA_HUB="1", PYTHONIOENCODING="utf-8", PYTHONUTF8="1")
+    env.pop("MESA_DADOS", None)
+    env.pop("MESA_CONVIDADO", None)
+    if pid != DONO:
+        env.update(MESA_DADOS=str(preparar_pasta(pid, mesa)), MESA_CONVIDADO="1")
+    chave = chave_da_mesa(pid, mesa)
+    porta = porta_livre()
+    env["MESA_PORTA"] = str(porta)
+    log_dir = DADOS / "logs"
+    log_dir.mkdir(parents=True, exist_ok=True)
+    log = open(log_dir / f"{pid}-{mesa}.log", "ab")
+    proc = subprocess.Popen([sys.executable, str(raiz / "ferramentas" / "interface.py"), "--sem-navegador"],
+                            cwd=str(raiz), env=env, stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                            creationflags=FLAGS)
+    log.close()
+    prender_ao_menu(proc)
+    inicio = time.time()
+    while time.time() - inicio < 45:
+        if proc.poll() is not None:
+            return "", f"A mesa de {info['nome']} não abriu (veja Menu/dados/logs/{pid}-{mesa}.log)."
+        if responde(porta, 0.5) is not None:
+            break
+        time.sleep(0.25)
+    else:
+        proc.kill()
+        return "", f"A mesa de {info['nome']} demorou demais para abrir."
+    rota = rota_de(pid, mesa)
+    with trava:
+        mesas_abertas[(pid, mesa)] = {"proc": proc, "porta": porta, "chave": chave, "rota": rota, "desde": time.time()}
+    print(f"  Aberta: {info['nome']} ({nome_do_perfil(pid)})")
+    return rota, ""
+
+
+def fechar_mesa(pid, mesa):
+    with trava:
+        m = mesas_abertas.pop((pid, mesa), None)
+    if not m:
+        return
+    if m["proc"].poll() is None:
+        m["proc"].kill()
+        try:
+            m["proc"].wait(5)
+        except subprocess.TimeoutExpired:
+            pass
+    if pid == DONO:                      # a música do PC (o tocador roda à parte) para junto
+        try:
+            subprocess.run([sys.executable, str(RPG / mesa / "ferramentas" / "trilha.py"), "--desligar"],
+                           cwd=str(RPG / mesa), capture_output=True, timeout=10, creationflags=FLAGS,
+                           env={k: v for k, v in os.environ.items() if k not in ("MESA_DADOS", "MESA_CONVIDADO")})
+        except (OSError, subprocess.SubprocessError):
+            pass
+    print(f"  Fechada: {mesa} ({nome_do_perfil(pid)})")
+
+
+def fechar_tudo():
+    for pid, mesa in list(mesas_abertas):
+        fechar_mesa(pid, mesa)
+    p = tunel.get("proc")
+    if p and p.poll() is None:
+        p.kill()
+
+
+def mesa_viva(pid, mesa):
+    with trava:
+        m = mesas_abertas.get((pid, mesa))
+        if m and m["proc"].poll() is not None:
+            mesas_abertas.pop((pid, mesa), None)      # caiu sozinha
+            return None
+        return m
+
+
+# ---------------------------------------------------------------- link público (túnel rápido do Cloudflare)
+
+def achar_cloudflared():
+    exe = shutil.which("cloudflared")
+    if exe:
+        return exe
+    for base in (os.environ.get("ProgramFiles(x86)", ""), os.environ.get("ProgramFiles", "")):
+        c = pathlib.Path(base) / "cloudflared" / "cloudflared.exe"
+        if base and c.exists():
+            return str(c)
+    pacotes = pathlib.Path(os.environ.get("LOCALAPPDATA", "")) / "Microsoft" / "WinGet" / "Packages"
+    if os.environ.get("LOCALAPPDATA") and pacotes.exists():
+        for c in pacotes.glob("Cloudflare.cloudflared*/cloudflared*.exe"):
+            return str(c)
+    return ""
+
+
+def endereco_existe(host):
+    try:
+        req = urllib.request.Request(f"https://cloudflare-dns.com/dns-query?name={host}&type=A",
+                                     headers={"Accept": "application/dns-json"})
+        with urllib.request.urlopen(req, timeout=6) as r:
+            d = json.loads(r.read().decode("utf-8"))
+        return d.get("Status") == 0 and bool(d.get("Answer"))
+    except Exception:
+        pass
+    try:
+        socket.getaddrinfo(host, 443)
+        return True
+    except OSError:
+        return False
+
+
+def abrir_tunel():
+    exe = achar_cloudflared()
+    if not exe:
+        tunel.update(estado="sem-cloudflared", url="")
+        return
+    proc = subprocess.Popen([exe, "tunnel", "--no-autoupdate", "--url", f"http://127.0.0.1:{PORTA}"],
+                            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL,
+                            creationflags=FLAGS)
+    tunel.update(proc=proc, estado="espera", url="")
+
+    def ler():
+        achou = False
+        for linha in proc.stderr:
+            m = re.search(rb"https://[-a-z0-9]+\.trycloudflare\.com", linha)
+            if m and not achou:
+                achou = True
+                threading.Thread(target=esperar_no_ar, args=(proc, m.group(0).decode()), daemon=True).start()
+        if tunel.get("proc") is proc:
+            tunel.update(url="", estado="erro: o link público fechou (feche e abra o menu de novo)")
+    threading.Thread(target=ler, daemon=True).start()
+
+
+def esperar_no_ar(proc, url, limite=600):
+    host = urllib.parse.urlsplit(url).hostname
+    inicio = time.time()
+    while tunel.get("proc") is proc and proc.poll() is None and time.time() - inicio < limite:
+        if endereco_existe(host):
+            break
+        time.sleep(4)
+    if tunel.get("proc") is proc and proc.poll() is None:
+        tunel.update(url=url, estado="ok")
+        print(f"  Link público no ar: {url}")
+
+
+def instalar_tunel():
+    if tunel.get("estado") == "instalando":
+        return
+    tunel["estado"] = "instalando"
+
+    def rodar():
+        try:
+            subprocess.run(["winget", "install", "--id", "Cloudflare.cloudflared", "-e", "--silent",
+                            "--accept-source-agreements", "--accept-package-agreements"],
+                           capture_output=True, creationflags=FLAGS, timeout=600)
+        except (OSError, subprocess.SubprocessError):
+            pass
+        if achar_cloudflared():
+            abrir_tunel()
+        else:
+            tunel["estado"] = "erro: não consegui instalar sozinho. No PowerShell: winget install Cloudflare.cloudflared"
+    threading.Thread(target=rodar, daemon=True).start()
+
+
+def base_publica():
+    return tunel["url"] if tunel.get("estado") == "ok" else ""
+
+
+def link_pessoal(pid, estado=None, base=None):
+    base = base_publica() if base is None else base
+    seg = segredo_do_perfil(pid, estado or ler_estado())
+    return f"{base}/?perfil={seg}" if base and seg else ""
+
+
+# ---------------------------------------------------------------- servidor
+
+def pagina_simples(titulo, texto):
+    return (f'<!DOCTYPE html><html lang="pt-BR"><head><meta charset="utf-8"><meta name="viewport" '
+            f'content="width=device-width, initial-scale=1"><title>{titulo}</title><style>body{{background:#0d0d10;'
+            f'color:#e6e1d6;font:17px/1.5 Georgia,serif;display:grid;place-items:center;min-height:100vh;margin:0;'
+            f'padding:20px;box-sizing:border-box}}main{{max-width:520px}}h1{{font-weight:500;letter-spacing:.06em}}'
+            f'a{{color:#d8b56a}}</style></head><body><main><h1>{titulo}</h1><p>{texto}</p></main></body></html>'
+            ).encode("utf-8")
+
+
+class Menu(BaseHTTPRequestHandler):
+    server_version = "MenuRPG"
+
+    def log_message(self, *a):
+        pass
+
+    # ------------------------------------------------ respostas
+    def responder(self, codigo, corpo, tipo="application/json; charset=utf-8", cabecalhos=()):
+        dados = corpo if isinstance(corpo, bytes) else json.dumps(corpo, ensure_ascii=False).encode("utf-8")
+        self.send_response(codigo)
+        self.send_header("Content-Type", tipo)
+        self.send_header("Content-Length", str(len(dados)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")       # os links pessoais têm o segredo na URL
+        for k, v in cabecalhos:
+            self.send_header(k, v)
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(dados)
+
+    def redirecionar(self, para, cabecalhos=()):
+        self.send_response(302)
+        self.send_header("Location", para)
+        self.send_header("Content-Length", "0")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Referrer-Policy", "no-referrer")
+        for k, v in cabecalhos:
+            self.send_header(k, v)
+        self.end_headers()
+
+    # ------------------------------------------------ quem está pedindo
+    def remoto(self):
+        return self.client_address[0] not in ("127.0.0.1", "::1") or bool(
+            self.headers.get("Cf-Connecting-Ip") or self.headers.get("Cf-Ray"))
+
+    def cookie(self, nome):
+        for parte in (self.headers.get("Cookie") or "").split(";"):
+            k, _, v = parte.strip().partition("=")
+            if k == nome:
+                return urllib.parse.unquote(v)
+        return ""
+
+    def perfil(self, estado=None):
+        """O perfil de quem pede: no próprio PC, o dono; de fora, o do cookie (link pessoal ou convite)."""
+        if not self.remoto():
+            return DONO
+        return perfil_do_segredo(self.cookie("rpg_perfil"), estado or ler_estado())
+
+    def cookie_perfil(self, segredo):
+        seguro = "; Secure" if self.headers.get("Cf-Ray") or "https" in (self.headers.get("Cf-Visitor") or "") else ""
+        return ("Set-Cookie", f"rpg_perfil={urllib.parse.quote(segredo)}; Path=/; Max-Age=31536000; HttpOnly; "
+                              f"SameSite=Lax{seguro}")
+
+    def ler_corpo(self, limite=MAX_CORPO):
+        n = int(self.headers.get("Content-Length") or 0)
+        if n > limite:
+            raise ValueError("corpo grande demais")
+        return self.rfile.read(n) if n else b""
+
+    # ------------------------------------------------ rotas
+    def do_GET(self):
+        self.tratar()
+
+    def do_HEAD(self):
+        self.tratar()
+
+    def do_POST(self):
+        self.tratar()
+
+    def tratar(self):
+        u = urllib.parse.urlsplit(self.path)
+        try:
+            if u.path.startswith("/m/"):
+                self.para_mesa(u)
+            elif u.path.startswith("/hub/api/"):
+                self.api(u)
+            elif u.path in ("/", "/index.html"):
+                self.inicio(u)
+            elif u.path == "/favicon.ico":
+                ico = AQUI / "icone.ico"
+                if not ico.exists():
+                    ico = next((RPG / m["id"] / "ferramentas" / "icone.ico" for m in listar_mesas()
+                                if (RPG / m["id"] / "ferramentas" / "icone.ico").exists()), None)
+                if ico:
+                    self.responder(200, ico.read_bytes(), "image/x-icon")
+                else:
+                    self.responder(404, {"erro": "sem ícone"})
+            else:
+                self.responder(404, {"erro": "não encontrado"})
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            pass
+
+    def inicio(self, u):
+        q = dict(urllib.parse.parse_qsl(u.query))
+        estado = ler_estado()
+        if q.get("perfil"):                               # link pessoal: guarda o perfil neste aparelho
+            pid = perfil_do_segredo(q["perfil"], estado)
+            if not pid:
+                self.responder(403, pagina_simples("Link inválido", "Este link pessoal não vale mais. "
+                                                   "Peça um novo ao dono da mesa."), "text/html; charset=utf-8")
+                return
+            self.redirecionar("/", [self.cookie_perfil(q["perfil"])])
+            return
+        pid = self.perfil(estado)
+        if not pid and not q.get("convite"):
+            self.responder(401, pagina_simples("Mesas de RPG", "Para entrar, abra o <b>link de convite</b> que o dono "
+                                               "da mesa mandou (ou o seu link pessoal)."), "text/html; charset=utf-8")
+            return
+        self.responder(200, PAGINA.read_bytes(), "text/html; charset=utf-8")
+
+    def api(self, u):
+        caminho = u.path[len("/hub/api"):]
+        estado = ler_estado()
+        pid = self.perfil(estado)
+        if self.command == "POST":
+            if self.headers.get("X-Menu") != "1":       # só a página do menu manda: outro site não dá ordens
+                self.responder(403, {"erro": "pedido recusado"})
+                return
+            try:
+                corpo = json.loads(self.ler_corpo(200_000) or b"{}")
+                corpo = corpo if isinstance(corpo, dict) else {}
+            except ValueError:
+                corpo = {}
+            if caminho == "/perfil":
+                novo, segredo, erro = criar_perfil(corpo.get("nome"), corpo.get("convite"))
+                if erro:
+                    self.responder(400, {"erro": erro})
+                else:
+                    print(f"  Perfil novo: {corpo.get('nome')}")
+                    self.responder(200, {"ok": True}, cabecalhos=[self.cookie_perfil(segredo)])
+                return
+            if not pid:
+                self.responder(401, {"erro": "Abra o menu pelo seu link pessoal."})
+                return
+            self.api_post(caminho, corpo, pid, estado)
+            return
+        if caminho == "/estado":
+            if not pid:
+                q = dict(urllib.parse.parse_qsl(u.query))
+                valido = bool(q.get("convite")) and secrets.compare_digest(q["convite"], estado["chave_convite"])
+                self.responder(200, {"perfil": None, "convite_valido": valido})
+                return
+            self.responder(200, self.estado_para(pid, estado))
+            return
+        self.responder(404, {"erro": "não encontrado"})
+
+    def estado_para(self, pid, estado):
+        if pid != DONO:
+            p = estado["perfis"].get(pid)
+            if p and p.get("visto", "")[:13] != time.strftime("%Y-%m-%d %H"):
+                with trava:
+                    e2 = ler_estado()
+                    if pid in e2["perfis"]:
+                        e2["perfis"][pid]["visto"] = time.strftime("%Y-%m-%d %H:%M")
+                        gravar_estado(e2)
+        jogos = []
+        for m in listar_mesas():
+            aberta = mesa_viva(pid, m["id"])
+            modo = responde(aberta["porta"], 0.8) if aberta else None
+            jogos.append(dict(m, aberta=bool(aberta), grupo=bool(modo and modo.get("grupo")),
+                              rota=aberta["rota"] if aberta else ""))
+        r = {"perfil": {"id": pid, "nome": nome_do_perfil(pid, estado), "dono": pid == DONO},
+             "jogos": jogos, "no_pc": not self.remoto(),
+             "tunel": {"estado": tunel.get("estado", ""), "url": base_publica()},
+             "link_pessoal": link_pessoal(pid, estado)}
+        if pid == DONO:
+            base = base_publica()
+            r["convite"] = f"{base}/?convite={estado['chave_convite']}" if base else ""
+            r["perfis"] = [{"id": k, "nome": p.get("nome", k), "visto": p.get("visto", ""),
+                            "link": link_pessoal(k, estado, base),
+                            "abertas": [mesa for (q, mesa) in list(mesas_abertas) if q == k and mesa_viva(q, mesa)]}
+                           for k, p in sorted(estado["perfis"].items(), key=lambda kv: normalizar(kv[1].get("nome")))]
+        return r
+
+    def api_post(self, caminho, corpo, pid, estado):
+        if caminho == "/abrir":
+            rota, erro = abrir_mesa(pid, str(corpo.get("mesa") or ""))
+            self.responder(400 if erro else 200, {"erro": erro} if erro else {"ok": True, "url": f"/m/{rota}/"})
+        elif caminho == "/fechar":
+            fechar_mesa(pid, str(corpo.get("mesa") or ""))
+            self.responder(200, {"ok": True})
+        elif pid != DONO:
+            self.responder(403, {"erro": "Só o dono da mesa pode fazer isso."})
+        elif caminho == "/fechar-de":                   # o dono fecha a mesa de um convidado (libera o PC)
+            fechar_mesa(str(corpo.get("perfil") or ""), str(corpo.get("mesa") or ""))
+            self.responder(200, {"ok": True})
+        elif caminho == "/novo-convite":
+            with trava:
+                e = ler_estado()
+                e["chave_convite"] = secrets.token_urlsafe(18)
+                gravar_estado(e)
+            self.responder(200, {"ok": True})
+        elif caminho == "/novo-link":                   # troca o link pessoal de um convidado (o antigo para)
+            with trava:
+                e = ler_estado()
+                alvo = e["perfis"].get(str(corpo.get("perfil") or ""))
+                if alvo:
+                    alvo["segredo"] = secrets.token_urlsafe(18)
+                    gravar_estado(e)
+            self.responder(200 if alvo else 400, {"ok": True} if alvo else {"erro": "Perfil não encontrado."})
+        elif caminho == "/remover-perfil":
+            erro = remover_perfil(str(corpo.get("perfil") or ""))
+            self.responder(400 if erro else 200, {"erro": erro} if erro else {"ok": True})
+        elif caminho == "/instalar-tunel":
+            instalar_tunel()
+            self.responder(200, {"ok": True})
+        else:
+            self.responder(404, {"erro": "não encontrado"})
+
+    # ------------------------------------------------ a página e a API de uma mesa: /m/<rota>/...
+    def para_mesa(self, u):
+        m = re.fullmatch(r"/m/([A-Za-z0-9]{6,40})(/.*)?", u.path)
+        if not m:
+            self.responder(404, {"erro": "não encontrado"})
+            return
+        rota, resto = m.group(1), m.group(2)
+        if resto is None:                                 # /m/abc -> /m/abc/ (a página usa endereços relativos)
+            self.redirecionar(f"/m/{rota}/" + (f"?{u.query}" if u.query else ""))
+            return
+        dono_pid, mesa = dono_da_rota(rota)
+        if not dono_pid:
+            self.responder(404, pagina_simples("Mesa não encontrada", "Este link de mesa não existe mais."),
+                           "text/html; charset=utf-8")
+            return
+        quem = self.perfil()
+        aberta = mesa_viva(dono_pid, mesa)
+        if not aberta and quem == dono_pid:              # o anfitrião voltou por um favorito: abre de novo
+            _, erro = abrir_mesa(dono_pid, mesa)
+            if erro:
+                self.responder(503, pagina_simples("Mesa fechada", erro), "text/html; charset=utf-8")
+                return
+            aberta = mesa_viva(dono_pid, mesa)
+        if not aberta:
+            if resto.startswith("/api/"):
+                self.responder(503, {"erro": "A mesa está fechada. Peça ao anfitrião para abri-la no menu."})
+            else:
+                self.responder(503, pagina_simples("Mesa fechada", "O anfitrião ainda não abriu esta mesa (ou já a "
+                                                   "fechou). Peça a ele para abrir o jogo no menu e recarregue a página."),
+                               "text/html; charset=utf-8")
+            return
+        self.repassar(aberta, resto + (f"?{u.query}" if u.query else ""), quem == dono_pid, dono_pid)
+
+    def repassar(self, aberta, caminho, e_anfitriao, dono_pid):
+        try:
+            corpo = self.ler_corpo()
+        except ValueError:
+            self.responder(413, {"erro": "Arquivo grande demais."})
+            return
+        tira = {"host", "connection", "keep-alive", "proxy-connection", "transfer-encoding", "upgrade", "cookie",
+                "x-remoto", "x-publico", "x-tunel", "x-link-pessoal", "content-length"}
+        cab = {k: v for k, v in self.headers.items() if k.lower() not in tira}
+        if e_anfitriao:
+            cab["X-Chave"] = aberta["chave"]          # o anfitrião é reconhecido pelo menu, em qualquer aparelho
+        if self.remoto():
+            cab["X-Remoto"] = "1"
+        base = base_publica()
+        cab["X-Publico"] = f"{base}/m/{aberta['rota']}/" if base else ""
+        cab["X-Tunel"] = tunel.get("estado", "")
+        cab["X-Link-Pessoal"] = link_pessoal(dono_pid) if e_anfitriao else ""
+        cab["Content-Length"] = str(len(corpo))
+        conn = http.client.HTTPConnection("127.0.0.1", aberta["porta"], timeout=1800)
+        try:
+            conn.request(self.command, caminho, body=corpo if self.command == "POST" else None, headers=cab)
+            r = conn.getresponse()
+        except (OSError, http.client.HTTPException):
+            conn.close()
+            self.responder(502, {"erro": "A mesa não respondeu (ela pode ter fechado). Volte ao menu e abra de novo."})
+            return
+        try:
+            self.send_response(r.status, r.reason)
+            tamanho = None
+            for k, v in r.getheaders():
+                kl = k.lower()
+                if kl in ("connection", "keep-alive", "transfer-encoding", "server", "date"):
+                    continue
+                if kl == "content-length":
+                    tamanho = int(v)
+                self.send_header(k, v)
+            if tamanho is None:
+                self.send_header("Connection", "close")
+                self.close_connection = True
+            self.end_headers()
+            if self.command == "HEAD":
+                return
+            while True:                                 # repassa aos pedaços: a narração chega em fluxo
+                bloco = r.read1(65536) if tamanho is None else r.read(min(65536, tamanho))
+                if not bloco:
+                    break
+                self.wfile.write(bloco)
+                self.wfile.flush()
+                if tamanho is not None:
+                    tamanho -= len(bloco)
+                    if tamanho <= 0:
+                        break
+        finally:
+            conn.close()
+
+
+# ---------------------------------------------------------------- abrir
+
+def ao_sair_do_windows():
+    """Fechar a janela do menu (ou desligar o PC) fecha também as mesas que ele abriu."""
+    atexit.register(fechar_tudo)
+    if os.name != "nt":
+        return
+    try:
+        import ctypes
+        from ctypes import wintypes
+        tipo = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.DWORD)
+
+        def aviso(_evento):
+            fechar_tudo()
+            return False
+        ao_sair_do_windows.ref = tipo(aviso)
+        ctypes.windll.kernel32.SetConsoleCtrlHandler(ao_sair_do_windows.ref, True)
+    except Exception:
+        pass
+
+
+def main():
+    global REDE
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8")
+    args = sys.argv[1:]
+    REDE = "--rede" in args
+    estado = ler_estado()
+    try:
+        servidor = ThreadingHTTPServer(("0.0.0.0" if REDE else "127.0.0.1", PORTA), Menu)
+    except OSError:
+        print(f"O menu já está aberto em http://127.0.0.1:{PORTA}/")
+        if "--sem-navegador" not in args:
+            webbrowser.open(f"http://127.0.0.1:{PORTA}/")
+        return
+    servidor.daemon_threads = True
+    ao_sair_do_windows()
+    print("MENU DAS MESAS DE RPG (feche esta janela para fechar o menu e todas as mesas abertas por ele)")
+    print(f"  Neste PC: http://127.0.0.1:{PORTA}/")
+    if "--sem-tunel" not in args:
+        abrir_tunel()
+        if tunel.get("estado") == "sem-cloudflared":
+            print("  Link público: falta o cloudflared (no menu, clique em Instalar; ou winget install Cloudflare.cloudflared)")
+        else:
+            print("  Link público: abrindo… (aparece no menu, com o link de convite dos amigos)")
+    if "--sem-navegador" not in args:
+        threading.Timer(0.6, webbrowser.open, [f"http://127.0.0.1:{PORTA}/"]).start()
+    del estado
+    try:
+        servidor.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        fechar_tudo()
+
+
+if __name__ == "__main__":
+    main()

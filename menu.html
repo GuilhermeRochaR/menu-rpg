@@ -1,0 +1,211 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#0c0c0f">
+<title>Mesas de RPG</title>
+<link rel="icon" href="/favicon.ico" sizes="any">
+<style>
+:root { --fundo: #0b0b0e; --painel: #131318; --painel2: #1a1a21; --linha: #2a2a33; --texto: #e8e3d8; --suave: #a39e93;
+        --fraco: #6b675f; --ouro: #d4b26a; --ok: #77a85a; --perigo: #c0504d; }
+* { box-sizing: border-box; }
+body { margin: 0; background: radial-gradient(ellipse at top, #17171d 0%, var(--fundo) 60%) fixed; color: var(--texto);
+       font: 16px/1.5 Georgia, "Times New Roman", serif; min-height: 100vh; }
+main { max-width: 1060px; margin: 0 auto; padding: 28px 18px 60px; }
+header { display: flex; align-items: flex-end; justify-content: space-between; gap: 14px; flex-wrap: wrap;
+         border-bottom: 1px solid var(--linha); padding-bottom: 16px; margin-bottom: 22px; }
+h1 { margin: 0; font-weight: 500; letter-spacing: .14em; font-size: 26px; }
+h1 small { display: block; font-size: 13px; letter-spacing: .08em; color: var(--suave); margin-top: 2px; }
+h2 { font-weight: 500; letter-spacing: .12em; font-size: 14px; color: var(--ouro); margin: 34px 0 10px; text-transform: uppercase; }
+.quem { color: var(--suave); font-size: 14px; text-align: right; }
+.quem b { color: var(--texto); font-weight: 500; }
+button, .botao { font: inherit; font-size: 15px; border-radius: 9px; border: 1px solid var(--linha); background: var(--painel2);
+                 color: var(--texto); padding: 8px 14px; cursor: pointer; transition: background .15s, border-color .15s; }
+button:hover:not(:disabled) { border-color: var(--suave); }
+button:disabled { opacity: .55; cursor: default; }
+button.forte { background: var(--ouro); color: #1b1505; border-color: var(--ouro); font-weight: bold; }
+button.perigo { color: #f0b3b1; border-color: #5a2a29; }
+button.mini { font-size: 13px; padding: 4px 10px; }
+.grade { display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); gap: 14px; }
+.jogo { position: relative; border-radius: 14px; border: 1px solid var(--linha); background: var(--painel); padding: 18px 16px 14px;
+        display: flex; flex-direction: column; gap: 8px; min-height: 170px; overflow: hidden; }
+.jogo::before { content: ""; position: absolute; inset: 0 0 auto 0; height: 4px; background: var(--cor); }
+.jogo::after { content: ""; position: absolute; right: -40px; top: -40px; width: 140px; height: 140px; border-radius: 50%;
+               background: radial-gradient(circle, color-mix(in srgb, var(--cor) 35%, transparent), transparent 70%); pointer-events: none; }
+.jogo h3 { margin: 4px 0 0; font-weight: 500; font-size: 21px; letter-spacing: .05em; font-family: var(--fonte); color: var(--cor2); }
+.jogo .sub { color: var(--suave); font-size: 13.5px; flex: 1; }
+.jogo .acoes { display: flex; gap: 8px; flex-wrap: wrap; }
+.jogo .acoes button.jogar { flex: 1; background: var(--cor); border-color: var(--cor); color: #fff; font-weight: bold; }
+.tag { display: inline-block; font-size: 11.5px; letter-spacing: .08em; padding: 1px 8px; border-radius: 99px; border: 1px solid var(--ok);
+       color: var(--ok); margin-right: 4px; }
+.tag.grupo { border-color: var(--ouro); color: var(--ouro); }
+.painel { border: 1px solid var(--linha); background: var(--painel); border-radius: 14px; padding: 16px; }
+.painel p { margin: 0 0 10px; color: var(--suave); font-size: 14.5px; }
+.link { display: flex; gap: 8px; align-items: center; margin: 8px 0; }
+.link input { flex: 1; min-width: 0; font: 13.5px ui-monospace, Consolas, monospace; background: var(--fundo); color: var(--texto);
+              border: 1px solid var(--linha); border-radius: 8px; padding: 8px 10px; }
+.perfis { display: flex; flex-direction: column; gap: 8px; margin-top: 10px; }
+.perfil { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; padding: 10px 12px; border: 1px solid var(--linha);
+          border-radius: 10px; background: var(--painel2); }
+.perfil .nome { flex: 1; min-width: 160px; }
+.perfil small { color: var(--fraco); display: block; }
+.aviso { color: var(--suave); font-size: 14px; margin: 8px 0 0; }
+.erro { color: #f0a09d; font-size: 14px; min-height: 1.2em; margin-top: 8px; }
+.entrada { max-width: 440px; margin: 12vh auto 0; text-align: center; }
+.entrada input { width: 100%; font: inherit; font-size: 18px; padding: 12px; border-radius: 10px; border: 1px solid var(--linha);
+                 background: var(--painel); color: var(--texto); margin: 16px 0 10px; text-align: center; }
+.estado-link { font-size: 13.5px; color: var(--suave); }
+.estado-link b { color: var(--ok); font-weight: normal; }
+@media (max-width: 560px) { h1 { font-size: 21px; } .quem { text-align: left; } }
+</style>
+</head>
+<body>
+<main id="app"><p class="aviso">Carregando…</p></main>
+<script>
+const $ = s => document.querySelector(s);
+const esc = s => String(s ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+let ESTADO = null, ocupado = false;
+
+async function post(url, dados) {
+  try {
+    const r = await fetch(url, { method: "POST", headers: { "Content-Type": "application/json", "X-Menu": "1" }, body: JSON.stringify(dados || {}) });
+    return await r.json();
+  } catch (e) { return { erro: "O menu não respondeu (o PC está ligado e com o menu aberto?)." }; }
+}
+async function copiar(texto, botao) {
+  try { await navigator.clipboard.writeText(texto); }
+  catch (e) { const i = document.createElement("textarea"); i.value = texto; document.body.appendChild(i); i.select(); document.execCommand("copy"); i.remove(); }
+  if (botao) { const t = botao.textContent; botao.textContent = "Copiado!"; setTimeout(() => { botao.textContent = t; }, 1500); }
+}
+function campoLink(valor, rotulo) {
+  return valor ? `<div class="link"><input readonly value="${esc(valor)}" onclick="this.select()" aria-label="${esc(rotulo)}">
+    <button type="button" class="mini" data-copiar="${esc(valor)}">Copiar</button></div>` : "";
+}
+function textoTunel(t) {
+  if (t.estado === "ok") return `<span class="estado-link"><b>●</b> Link público no ar</span>`;
+  if (t.estado === "espera") return `<span class="estado-link">Abrindo o link público… (pode levar alguns minutos)</span>`;
+  if (t.estado === "instalando") return `<span class="estado-link">Instalando o programa do link (cloudflared)… se o Windows pedir permissão, clique em Sim.</span>`;
+  if (t.estado === "sem-cloudflared") return `<span class="estado-link">Para jogar fora deste PC falta o programa do link (cloudflared). <button type="button" class="mini" id="instalar">Instalar</button></span>`;
+  if ((t.estado || "").startsWith("erro:")) return `<span class="estado-link">${esc(t.estado.slice(5))}</span>`;
+  return `<span class="estado-link">Sem link público (só neste PC).</span>`;
+}
+
+/* ---------------- primeira vez de um amigo: escolher o nome */
+function telaEntrada(valido, convite) {
+  $("#app").innerHTML = valido ? `<div class="entrada"><h1>MESAS DE RPG<small>Você foi convidado para jogar</small></h1>
+      <p class="aviso">Escolha o nome que os outros vão ver. Você ganha um perfil só seu: as suas campanhas e personagens
+      ficam guardados, e só você os vê.</p>
+      <input id="nome" maxlength="30" placeholder="Seu nome" autocomplete="nickname">
+      <button type="button" class="forte" id="entrar" style="width:100%">Entrar</button>
+      <div class="erro" id="erro"></div></div>`
+    : `<div class="entrada"><h1>MESAS DE RPG</h1><p class="aviso">Este link de convite não vale mais. Peça um novo ao dono da mesa.</p></div>`;
+  if (!valido) return;
+  $("#nome").focus();
+  const ir = async () => {
+    $("#entrar").disabled = true;
+    const r = await post("/hub/api/perfil", { nome: $("#nome").value, convite });
+    if (r.erro) { $("#erro").textContent = r.erro; $("#entrar").disabled = false; return; }
+    history.replaceState(null, "", "/"); carregar();
+  };
+  $("#entrar").onclick = ir;
+  $("#nome").onkeydown = e => { if (e.key === "Enter") ir(); };
+}
+
+/* ---------------- o menu */
+function desenhar() {
+  const e = ESTADO, dono = e.perfil.dono;
+  const jogos = e.jogos.map(j => `
+    <div class="jogo" style="--cor:${esc(j.cor)};--cor2:${esc(j.cor2)};--fonte:${esc(j.fonte)}">
+      <div>${j.aberta ? `<span class="tag">ABERTA</span>` : ""}${j.grupo ? `<span class="tag grupo">EM GRUPO</span>` : ""}</div>
+      <h3>${esc(j.nome)}</h3>
+      <div class="sub">${esc(j.completo)}</div>
+      <div class="acoes">
+        <button type="button" class="jogar" data-abrir="${esc(j.id)}">${j.aberta ? "Voltar à mesa" : "Jogar"}</button>
+        ${j.aberta ? `<button type="button" data-fechar="${esc(j.id)}" title="Fecha esta mesa (quem estiver nela sai)">Fechar</button>` : ""}
+      </div>
+    </div>`).join("");
+  const meuLink = e.link_pessoal ? `<div class="painel" style="margin-top:14px">
+      <p>${dono ? "<b>Seu link de anfitrião</b> (não compartilhe): abre este menu no celular ou em outro computador, com todas as mesas, sem precisar de outro link."
+               : "<b>Seu link pessoal</b> (não compartilhe): abre o seu menu em outro aparelho. Guarde-o: é por ele que você volta."}</p>
+      ${campoLink(e.link_pessoal, "Seu link pessoal")}</div>` : "";
+  let convidados = "";
+  if (dono) {
+    const lista = (e.perfis || []).map(p => `
+      <div class="perfil"><div class="nome"><b>${esc(p.nome)}</b><small>visto: ${esc(p.visto || "—")}${p.abertas.length ? " · jogando: " + esc(p.abertas.join(", ")) : ""}</small></div>
+        ${p.link ? `<button type="button" class="mini" data-copiar="${esc(p.link)}" title="O link pessoal dele, para mandar de novo">Copiar link dele</button>` : ""}
+        ${p.abertas.map(m => `<button type="button" class="mini" data-fechar-de="${esc(p.id)}" data-mesa="${esc(m)}">Fechar ${esc(m)}</button>`).join("")}
+        <button type="button" class="mini" data-novo-link="${esc(p.id)}" title="O link antigo dele para de funcionar">Trocar link</button>
+        <button type="button" class="mini perigo" data-remover="${esc(p.id)}">Remover</button></div>`).join("");
+    convidados = `<h2>Convidar amigos</h2><div class="painel">
+      <p>Mande este link para os amigos que vão <b>testar os jogos</b>. Cada um escolhe um nome e ganha um perfil próprio:
+         cria e joga as campanhas dele (solo ou em grupo), convida os amigos dele, e ninguém vê as campanhas e os personagens dos outros
+         (nem os seus). Tudo fica salvo neste PC, e funciona enquanto o PC estiver ligado com o menu aberto.
+         A IA usada é a sua (o seu plano do Claude).</p>
+      ${e.convite ? campoLink(e.convite, "Link de convite") : `<p class="aviso">O link de convite aparece aqui quando o link público estiver no ar.</p>`}
+      <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">${textoTunel(e.tunel)}
+        <button type="button" class="mini" id="novoConvite" title="O link de convite atual para de funcionar (quem já tem perfil continua entrando pelo link pessoal)">Trocar o link de convite</button></div>
+      ${lista ? `<h2 style="margin-top:22px">Perfis dos amigos</h2><div class="perfis">${lista}</div>` : `<p class="aviso">Nenhum amigo entrou ainda.</p>`}
+    </div>`;
+  }
+  $("#app").innerHTML = `
+    <header><h1>MESAS DE RPG<small>Escolha o jogo</small></h1>
+      <div class="quem">${dono ? "<b>Dono da mesa</b>" : `Perfil: <b>${esc(e.perfil.nome)}</b>`}<br>${dono ? "" : textoTunel(e.tunel)}</div></header>
+    <div class="grade">${jogos}</div>
+    <div class="erro" id="erro"></div>
+    <p class="aviso">Cada jogo aberto continua rodando quando você volta ao menu (pelo botão <b>☰ Jogos</b> da mesa): dá para trocar de jogo sem
+      fechar nada. <b>Fechar</b> encerra a mesa (quem estiver jogando nela sai).</p>
+    ${meuLink}${convidados}`;
+  ligarBotoes();
+}
+function ligarBotoes() {
+  document.querySelectorAll("[data-copiar]").forEach(b => b.onclick = () => copiar(b.dataset.copiar, b));
+  document.querySelectorAll("[data-abrir]").forEach(b => b.onclick = async () => {
+    if (ocupado) return; ocupado = true;
+    document.querySelectorAll("button").forEach(x => x.disabled = true); b.textContent = "Abrindo…";
+    const r = await post("/hub/api/abrir", { mesa: b.dataset.abrir });
+    if (r.erro) { ocupado = false; $("#erro").textContent = r.erro; carregar(); return; }
+    location.href = r.url;
+  });
+  document.querySelectorAll("[data-fechar]").forEach(b => b.onclick = async () => {
+    if (b.dataset.conf !== "1") { b.dataset.conf = "1"; b.textContent = "Fechar mesmo?"; return; }
+    b.disabled = true; await post("/hub/api/fechar", { mesa: b.dataset.fechar }); carregar();
+  });
+  document.querySelectorAll("[data-fechar-de]").forEach(b => b.onclick = async () => {
+    b.disabled = true; await post("/hub/api/fechar-de", { perfil: b.dataset.fecharDe, mesa: b.dataset.mesa }); carregar();
+  });
+  document.querySelectorAll("[data-novo-link]").forEach(b => b.onclick = async () => {
+    if (b.dataset.conf !== "1") { b.dataset.conf = "1"; b.textContent = "O link antigo para. Trocar?"; return; }
+    await post("/hub/api/novo-link", { perfil: b.dataset.novoLink }); carregar();
+  });
+  document.querySelectorAll("[data-remover]").forEach(b => b.onclick = async () => {
+    if (b.dataset.conf !== "1") { b.dataset.conf = "1"; b.textContent = "Remover? (as campanhas dele vão para a lixeira do menu)"; return; }
+    const r = await post("/hub/api/remover-perfil", { perfil: b.dataset.remover });
+    if (r.erro) $("#erro").textContent = r.erro;
+    carregar();
+  });
+  const nc = $("#novoConvite");
+  if (nc) nc.onclick = async () => {
+    if (nc.dataset.conf !== "1") { nc.dataset.conf = "1"; nc.textContent = "O link atual para de valer. Trocar?"; return; }
+    await post("/hub/api/novo-convite", {}); carregar();
+  };
+  const inst = $("#instalar");
+  if (inst) inst.onclick = async () => { inst.disabled = true; await post("/hub/api/instalar-tunel", {}); carregar(); };
+}
+
+async function carregar() {
+  const q = new URLSearchParams(location.search);
+  let e;
+  try { e = await (await fetch("/hub/api/estado" + (q.get("convite") ? "?convite=" + encodeURIComponent(q.get("convite")) : ""))).json(); }
+  catch (err) { $("#app").innerHTML = `<p class="aviso">O menu não respondeu. O PC está ligado, com o menu aberto?</p>`; return; }
+  if (!e.perfil) { telaEntrada(e.convite_valido, q.get("convite")); return; }
+  if (q.get("convite")) history.replaceState(null, "", "/");
+  const mudou = JSON.stringify(e) !== JSON.stringify(ESTADO);
+  ESTADO = e;
+  if (mudou && !ocupado && !document.querySelector("[data-conf='1']")) desenhar();
+}
+carregar();
+setInterval(() => { if (ESTADO && !document.hidden) carregar(); }, 5000);
+</script>
+</body>
+</html>
