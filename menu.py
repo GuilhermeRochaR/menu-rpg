@@ -461,7 +461,7 @@ def fechar_mesa(pid, mesa):
             pass
     if pid == DONO:                      # a música do PC (o tocador roda à parte) para junto
         try:
-            subprocess.run([sys.executable, str(RPG / mesa / "ferramentas" / "trilha.py"), "--desligar"],
+            subprocess.run([sys.executable, str(RPG / mesa / "ferramentas" / "trilha.py"), "--fechar"],
                            cwd=str(RPG / mesa), capture_output=True, timeout=10, creationflags=FLAGS,
                            env={k: v for k, v in os.environ.items() if k not in ("MESA_DADOS", "MESA_CONVIDADO")})
         except (OSError, subprocess.SubprocessError):
