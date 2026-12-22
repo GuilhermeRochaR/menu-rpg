@@ -719,7 +719,21 @@ def endereco_existe(host):
 TUNEL_FIXO = DADOS / "tunel-fixo.json"     # {"nome", "host"}: túnel nomeado do Cloudflare (endereço que não muda)
 
 
-def abrir_tunel_fixo(exe):
+TENTATIVAS_FIXO = 5                        # quedas seguidas, com internet, antes de apelar para o link rápido
+
+
+def tem_internet():
+    """O PC alcança a Cloudflare? (logo que o Windows liga, a rede demora um pouco)"""
+    for host, porta in (("1.1.1.1", 443), ("1.0.0.1", 443)):
+        try:
+            socket.create_connection((host, porta), 3).close()
+            return True
+        except OSError:
+            pass
+    return False
+
+
+def abrir_tunel_fixo(exe, tentativa=1):
     """Túnel nomeado (ex.: rpg.seudominio.com): o link de convite e os links pessoais não mudam ao reabrir o menu.
     Devolve False se não estiver configurado (aí vale o link rápido do trycloudflare)."""
     try:
@@ -740,7 +754,22 @@ def abrir_tunel_fixo(exe):
                 no_ar = True
                 tunel.update(url=url, estado="ok")
                 print(f"  Link público no ar (fixo): {url}")
-        if tunel.get("proc") is proc and not tunel.get("fechando"):   # o túnel fixo caiu: volta para o link rápido
+        if tunel.get("proc") is proc and not tunel.get("fechando"):   # caiu: espera a internet e tenta de novo
+            tunel.update(url="", estado="espera")
+            n = 1 if no_ar else tentativa + 1
+            if not tem_internet():
+                print("  Sem internet: o link fixo abre assim que ela voltar.")
+                n = 1
+                while not tem_internet():
+                    if tunel.get("fechando"):
+                        return
+                    time.sleep(5)
+            if n <= TENTATIVAS_FIXO:
+                time.sleep(3 * n)
+                if tunel.get("proc") is proc and not tunel.get("fechando") and abrir_tunel_fixo(exe, n):
+                    return
+            if tunel.get("fechando"):
+                return
             print("  O túnel fixo fechou; abrindo o link rápido (trycloudflare).")
             tunel.update(url="", estado="espera")
             abrir_tunel(rapido=True)
