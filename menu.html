@@ -50,7 +50,23 @@ button.mini { font-size: 13px; padding: 4px 10px; }
           border-radius: 10px; background: var(--painel2); }
 .perfil .nome { flex: 1; min-width: 160px; }
 .perfil small { color: var(--fraco); display: block; }
+.perfil small.status { color: var(--texto, #ddd); margin-top: 3px; }
+#autoEncerrar { background: transparent; color: inherit; border: 1px solid var(--linha); border-radius: 6px; padding: 3px 6px; font: inherit; }
 .aviso { color: var(--suave); font-size: 14px; margin: 8px 0 0; }
+.perfil small.online { color: var(--ok); }
+/* histórico de um amigo */
+#janelaHist { position: fixed; inset: 0; z-index: 50; background: #000b; display: flex; align-items: center; justify-content: center; padding: 14px; }
+#janelaHist[hidden] { display: none; }
+#janelaHist .caixa { width: min(620px, 100%); max-height: 88vh; display: flex; flex-direction: column; background: var(--painel);
+                     border: 1px solid var(--linha); border-radius: 14px; overflow: hidden; }
+#janelaHist .topo { display: flex; align-items: center; gap: 10px; padding: 14px 16px; border-bottom: 1px solid var(--linha); }
+#janelaHist .topo h3 { flex: 1; margin: 0; font-weight: 500; letter-spacing: .06em; }
+#janelaHist .topo small { display: block; color: var(--suave); font-size: 13px; letter-spacing: 0; }
+#janelaHist .corpo { overflow-y: auto; padding: 4px 16px 16px; }
+#janelaHist .dia { color: var(--ouro); font-size: 13px; letter-spacing: .1em; text-transform: uppercase; margin: 16px 0 6px; }
+#janelaHist .ev { display: flex; gap: 10px; padding: 5px 0; border-bottom: 1px solid #ffffff0a; font-size: 14.5px; }
+#janelaHist .ev .h { font: 13px ui-monospace, Consolas, monospace; color: var(--suave); flex: none; width: 46px; padding-top: 2px; }
+#janelaHist .ev small { display: block; color: var(--fraco); font-size: 12.5px; }
 .erro { color: #f0a09d; font-size: 14px; min-height: 1.2em; margin-top: 8px; }
 .entrada { max-width: 440px; margin: 12vh auto 0; text-align: center; }
 .entrada input { width: 100%; font: inherit; font-size: 18px; padding: 12px; border-radius: 10px; border: 1px solid var(--linha);
@@ -132,9 +148,13 @@ function desenhar() {
   let convidados = "";
   if (dono) {
     const lista = (e.perfis || []).map(p => `
-      <div class="perfil"><div class="nome"><b>${esc(p.nome)}</b><small>visto: ${esc(p.visto || "—")}${p.abertas.length ? " · jogando: " + esc(p.abertas.join(", ")) : ""}</small></div>
+      <div class="perfil"><div class="nome"><b>${esc(p.nome)}</b>${textoPresenca(p)}
+          ${(p.mesas || []).map(m => `<small class="status">${statusMesa(m)}</small>`).join("")}</div>
         ${p.link ? `<button type="button" class="mini" data-copiar="${esc(p.link)}" title="O link pessoal dele, para mandar de novo">Copiar link dele</button>` : ""}
-        ${p.abertas.map(m => `<button type="button" class="mini" data-fechar-de="${esc(p.id)}" data-mesa="${esc(m)}">Fechar ${esc(m)}</button>`).join("")}
+        ${(p.mesas || []).map(m => m.encerrando ? "" : `<button type="button" class="mini" data-encerrar-de="${esc(p.id)}" data-mesa="${esc(m.id)}"
+            title="O Narrador faz o resumo, dá a experiência e anota onde parou; depois a mesa fecha">Encerrar sessão (${esc(m.id)})</button>`).join("")}
+        ${p.abertas.map(m => `<button type="button" class="mini" data-fechar-de="${esc(p.id)}" data-mesa="${esc(m)}" title="Fecha na hora, sem resumo nem experiência (o que já foi narrado fica salvo)">Fechar ${esc(m)}</button>`).join("")}
+        <button type="button" class="mini" data-hist="${esc(p.id)}" title="Quando ele entrou, jogou e saiu">Histórico</button>
         <button type="button" class="mini" data-novo-link="${esc(p.id)}" title="O link antigo dele para de funcionar">Trocar link</button>
         <button type="button" class="mini perigo" data-remover="${esc(p.id)}">Remover</button></div>`).join("");
     convidados = `<h2>Convidar amigos</h2><div class="painel">
@@ -146,6 +166,10 @@ function desenhar() {
       <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">${textoTunel(e.tunel)}
         <button type="button" class="mini" id="novoConvite" title="O link de convite atual para de funcionar (quem já tem perfil continua entrando pelo link pessoal)">Trocar o link de convite</button></div>
       ${lista ? `<h2 style="margin-top:22px">Perfis dos amigos</h2><div class="perfis">${lista}</div>` : `<p class="aviso">Nenhum amigo entrou ainda.</p>`}
+      <p class="aviso" style="margin-top:14px">Mesa de amigo parada (sem ninguém jogando) há
+        <select id="autoEncerrar">${[[0, "nunca encerrar sozinho"], [1, "1 hora"], [2, "2 horas"], [3, "3 horas"], [6, "6 horas"], [12, "12 horas"]]
+          .map(([h, t]) => `<option value="${h}"${h === e.auto_encerrar_horas ? " selected" : ""}>${t}</option>`).join("")}</select>:
+        o menu encerra a sessão do jeito certo (resumo, experiência, onde parou) e fecha a mesa.</p>
     </div>`;
   }
   $("#app").innerHTML = `
@@ -158,7 +182,91 @@ function desenhar() {
     ${meuLink}${convidados}`;
   ligarBotoes();
 }
+function dataBr(h) { return h ? h.slice(8, 10) + "/" + h.slice(5, 7) + " às " + h.slice(11, 16) : ""; }
+function textoPresenca(p) {
+  const s = p.presenca || {};
+  if (s.online) return `<small class="online">🟢 online agora (entrou às ${esc(s.desde)})${s.jogando && s.jogando.length ? " · " + esc(s.jogando.join(", ")) : ""}</small>`;
+  return `<small>última vez: ${esc(dataBr(s.ultimo) || p.visto || "—")}</small>`;
+}
+function duracao(seg) {
+  const m = Math.round((seg || 0) / 60);
+  if (m < 1) return "menos de 1 min";
+  return m < 60 ? m + " min" : Math.floor(m / 60) + " h" + (m % 60 ? " " + (m % 60) + " min" : "");
+}
+const DIAS = ["domingo", "segunda", "terça", "quarta", "quinta", "sexta", "sábado"];
+function linhaHist(r) {
+  const jogo = esc(r.mesa || "") + (r.de === "sua" ? " <small>(na sua mesa em grupo)</small>" : r.de ? ` <small>(mesa em grupo de ${esc(r.de)})</small>` : "");
+  const motivo = r.motivo ? `<small>${esc(r.motivo)}</small>` : "";
+  const t = {
+    criado: ["✨", "criou o perfil (primeira vez no menu)"],
+    entrou: ["🟢", "entrou"],
+    saiu: ["⚪", `saiu <small>ficou ${duracao(r.dur)}${r.motivo ? " · " + esc(r.motivo) : ""}</small>`],
+    abriu: ["🎲", "abriu " + jogo],
+    jogando: ["▶️", "começou a jogar " + jogo],
+    parou: ["⏸", `parou de jogar ${jogo} <small>jogou ${duracao(r.dur)}</small>`],
+    encerrou: ["🌅", `sessão de ${jogo} encerrada (resumo e experiência) ${motivo}`],
+    fechou: ["✕", `${jogo} fechado ${motivo}`],
+  }[r.ev] || ["•", esc(r.ev)];
+  return `<div class="ev"><span class="h">${esc((r.h || "").slice(11, 16))}</span><span>${t[0]} ${t[1]}</span></div>`;
+}
+async function abrirHistorico(pid) {
+  let j = document.getElementById("janelaHist");
+  if (!j) {
+    j = document.createElement("div"); j.id = "janelaHist"; j.hidden = true;
+    j.innerHTML = `<div class="caixa"><div class="topo"><h3></h3><button type="button" class="mini" id="histAtualizar">Atualizar</button>
+      <button type="button" class="mini" id="histFechar">Fechar</button></div><div class="corpo"></div></div>`;
+    document.body.appendChild(j);
+    j.addEventListener("click", e => { if (e.target === j || e.target.id === "histFechar") j.hidden = true; });
+    document.addEventListener("keydown", e => { if (e.key === "Escape") j.hidden = true; });
+  }
+  j.querySelector("#histAtualizar").onclick = () => abrirHistorico(pid);
+  j.hidden = false;
+  const corpo = j.querySelector(".corpo");
+  if (!corpo.dataset.pid || corpo.dataset.pid !== pid) corpo.innerHTML = '<p class="aviso">Carregando…</p>';
+  corpo.dataset.pid = pid;
+  let r;
+  try { r = await (await fetch("/hub/api/acessos?perfil=" + encodeURIComponent(pid))).json(); }
+  catch (e) { corpo.innerHTML = '<p class="aviso">O menu não respondeu.</p>'; return; }
+  if (r.erro) { corpo.innerHTML = `<p class="aviso">${esc(r.erro)}</p>`; return; }
+  const s = r.presenca || {};
+  j.querySelector("h3").innerHTML = `${esc(r.nome)}<small>${s.online ? `🟢 online agora, desde ${esc(s.desde)}` : `última vez: ${esc(dataBr(s.ultimo) || "—")}`}
+    ${r.criado ? " · perfil criado em " + esc(dataBr(r.criado)) : ""}</small>`;
+  if (!r.eventos.length) { corpo.innerHTML = '<p class="aviso">Ainda não há nada registrado (o histórico começa a contar a partir de agora).</p>'; return; }
+  let dia = "", html = "";
+  for (const ev of r.eventos) {
+    const d = (ev.h || "").slice(0, 10);
+    if (d !== dia) {
+      dia = d; const dt = new Date(d + "T12:00:00");
+      html += `<div class="dia">${DIAS[dt.getDay()] || ""}, ${d.slice(8, 10)}/${d.slice(5, 7)}/${d.slice(0, 4)}</div>`;
+    }
+    html += linhaHist(ev);
+  }
+  corpo.innerHTML = html + '<p class="aviso" style="margin-top:14px">"Entrou" e "saiu" contam o aparelho dele com o menu ou um jogo aberto na tela. Fechar a página, apagar a tela ou ficar sem internet por mais de 2 minutos conta como saída (na hora do último sinal).</p>';
+}
+function tempo(min) {
+  if (min < 1) return "há menos de 1 min";
+  if (min < 60) return "há " + min + " min";
+  const h = Math.floor(min / 60), m = min % 60;
+  return "há " + h + " h" + (m ? " " + m + " min" : "");
+}
+function statusMesa(m) {
+  const nome = esc(m.id) + (m.grupo ? " em grupo" : "");
+  if (m.encerrando) return `🌅 ${nome}: encerrando a sessão (o Narrador escreve o resumo; depois a mesa fecha)`;
+  if (m.narrando) return `✍️ ${nome}: o Narrador está narrando`;
+  if (m.online) return `🟢 ${nome}: jogando agora` + (m.grupo && m.online_n > 1 ? ` (${m.online_n} na mesa)` : "") +
+                       (m.parada_min >= 10 ? ` · última jogada ${tempo(m.parada_min)}` : "");
+  return `⏸ ${nome}: aberta, ninguém na mesa · parada ${tempo(m.parada_min)}` + (m.pendente ? "" : " · sessão já encerrada");
+}
 function ligarBotoes() {
+  document.querySelectorAll("[data-encerrar-de]").forEach(b => b.onclick = async () => {
+    if (b.dataset.conf !== "1") { b.dataset.conf = "1"; b.textContent = "Encerrar a sessão dele e fechar a mesa?"; return; }
+    b.disabled = true; b.textContent = "Encerrando…";
+    const r = await post("/hub/api/encerrar-de", { perfil: b.dataset.encerrarDe, mesa: b.dataset.mesa, fechar: true });
+    if (r.erro) $("#erro").textContent = r.erro;
+    b.dataset.conf = ""; carregar();
+  });
+  const au = $("#autoEncerrar");
+  if (au) au.onchange = async () => { await post("/hub/api/auto-encerrar", { horas: Number(au.value) }); carregar(); };
   document.querySelectorAll("[data-copiar]").forEach(b => b.onclick = () => copiar(b.dataset.copiar, b));
   document.querySelectorAll("[data-abrir]").forEach(b => b.onclick = async () => {
     if (ocupado) return; ocupado = true;
@@ -174,6 +282,7 @@ function ligarBotoes() {
   document.querySelectorAll("[data-fechar-de]").forEach(b => b.onclick = async () => {
     b.disabled = true; await post("/hub/api/fechar-de", { perfil: b.dataset.fecharDe, mesa: b.dataset.mesa }); carregar();
   });
+  document.querySelectorAll("[data-hist]").forEach(b => b.onclick = () => abrirHistorico(b.dataset.hist));
   document.querySelectorAll("[data-novo-link]").forEach(b => b.onclick = async () => {
     if (b.dataset.conf !== "1") { b.dataset.conf = "1"; b.textContent = "O link antigo para. Trocar?"; return; }
     await post("/hub/api/novo-link", { perfil: b.dataset.novoLink }); carregar();
@@ -202,7 +311,7 @@ async function carregar() {
   if (q.get("convite")) history.replaceState(null, "", "/");
   const mudou = JSON.stringify(e) !== JSON.stringify(ESTADO);
   ESTADO = e;
-  if (mudou && !ocupado && !document.querySelector("[data-conf='1']")) desenhar();
+  if (mudou && !ocupado && !document.querySelector("[data-conf='1']") && document.activeElement?.id !== "autoEncerrar") desenhar();
 }
 carregar();
 setInterval(() => { if (ESTADO && !document.hidden) carregar(); }, 5000);

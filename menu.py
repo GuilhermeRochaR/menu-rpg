@@ -114,6 +114,117 @@ def perfil_do_segredo(segredo, estado):
     return None
 
 
+# ------------------------------------------------ histórico dos amigos: quando entraram, jogaram e saíram
+# dados/acessos.jsonl, uma linha por acontecimento. "Entrou" = o menu ou uma mesa dele começou a receber pedidos
+# do aparelho dele; "saiu" = parou (fechou a página, apagou a tela, perdeu a internet) há mais de AUSENTE_SEG.
+ACESSOS = DADOS / "acessos.jsonl"
+AUSENTE_SEG = 120
+MAX_ACESSOS = 20000                     # linhas guardadas (as mais antigas saem)
+trava_acessos = threading.Lock()
+presenca = {}                           # pid -> {"desde", "ultimo", "mesas": {chave: {"desde", "ultimo", "mesa", "de"}}}
+ultimo_evento = {}                      # pid -> o último acontecimento (para o cartão do perfil)
+
+
+def registrar(pid, ev, mesa="", quando=None, **extra):
+    if not pid or pid == DONO:
+        return
+    reg = {"h": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(quando or time.time())), "pid": pid, "ev": ev}
+    if mesa:
+        reg["mesa"] = mesa
+    reg.update({k: v for k, v in extra.items() if v not in ("", None)})
+    with trava_acessos:
+        try:
+            DADOS.mkdir(parents=True, exist_ok=True)
+            with open(ACESSOS, "a", encoding="utf-8") as f:
+                f.write(json.dumps(reg, ensure_ascii=False) + "\n")
+        except OSError:
+            pass
+        ultimo_evento[pid] = reg
+
+
+def ler_acessos(pid=None):
+    try:
+        linhas = ACESSOS.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return []
+    saida = []
+    for l in linhas:
+        try:
+            r = json.loads(l)
+        except ValueError:
+            continue
+        if isinstance(r, dict) and (pid is None or r.get("pid") == pid):
+            saida.append(r)
+    return saida
+
+
+def preparar_acessos():
+    """Ao abrir o menu: corta o arquivo se ficou grande e lembra o último acontecimento de cada um."""
+    todos = ler_acessos()
+    if len(todos) > MAX_ACESSOS:
+        todos = todos[-MAX_ACESSOS:]
+        with trava_acessos:
+            tmp = ACESSOS.with_suffix(".tmp")
+            tmp.write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in todos), encoding="utf-8")
+            os.replace(tmp, ACESSOS)
+    for r in todos:
+        ultimo_evento[r.get("pid")] = r
+
+
+def tocar(pid, mesa="", dono_mesa=""):
+    """Chegou um pedido do aparelho de `pid` (o menu dele ou uma mesa): marca que ele está aqui agora."""
+    if not pid or pid == DONO:
+        return
+    agora = time.time()
+    with trava_acessos:
+        p = presenca.get(pid)
+        novo = p is None
+        if novo:
+            p = presenca[pid] = {"desde": agora, "ultimo": agora, "mesas": {}}
+        p["ultimo"] = agora
+        nova_mesa = False
+        if mesa:
+            chave = f"{dono_mesa or pid}/{mesa}"
+            m = p["mesas"].get(chave)
+            if not m:
+                nova_mesa = True
+                m = p["mesas"][chave] = {"desde": agora, "mesa": mesa,
+                                        "de": "" if not dono_mesa or dono_mesa == pid else "sua" if dono_mesa == DONO
+                                        else nome_do_perfil(dono_mesa)}
+            m["ultimo"] = agora
+    if novo:
+        registrar(pid, "entrou")
+    if nova_mesa:
+        registrar(pid, "jogando", mesa, de=m["de"])
+
+
+def conferir_presenca(todos=False, motivo=""):
+    """Quem parou de mandar pedidos há mais de AUSENTE_SEG saiu (na hora do último pedido). todos: o menu vai fechar."""
+    agora, saidas = time.time(), []
+    with trava_acessos:
+        for pid, p in list(presenca.items()):
+            for chave, m in list(p["mesas"].items()):
+                if todos or agora - m["ultimo"] > AUSENTE_SEG:
+                    saidas.append((pid, "parou", m["mesa"], m["ultimo"], int(m["ultimo"] - m["desde"]), m["de"]))
+                    del p["mesas"][chave]
+            if todos or agora - p["ultimo"] > AUSENTE_SEG:
+                saidas.append((pid, "saiu", "", p["ultimo"], int(p["ultimo"] - p["desde"]), ""))
+                del presenca[pid]
+    for pid, ev, mesa, quando, dur, de in saidas:
+        registrar(pid, ev, mesa, quando, dur=dur, de=de, motivo=motivo)
+
+
+def resumo_presenca(pid):
+    """Para o cartão do perfil: online agora (desde quando, em que jogos) ou a última vez que apareceu."""
+    with trava_acessos:
+        p = presenca.get(pid)
+        if p:
+            return {"online": True, "desde": time.strftime("%H:%M", time.localtime(p["desde"])),
+                    "jogando": sorted({m["mesa"] + (" (na sua mesa em grupo)" if m["de"] == "sua" else f" (grupo de {m['de']})" if m["de"] else "") for m in p["mesas"].values()})}
+        u = ultimo_evento.get(pid)
+    return {"online": False, "ultimo": u.get("h", "")[:16] if u else ""}
+
+
 def criar_perfil(nome, convite):
     """Um amigo entrou pelo link de convite e escolheu um nome. Devolve (id, segredo, erro)."""
     with trava:
@@ -135,6 +246,7 @@ def criar_perfil(nome, convite):
         estado["perfis"][pid] = {"nome": nome, "segredo": segredo, "criado": time.strftime("%Y-%m-%d %H:%M"),
                                  "visto": time.strftime("%Y-%m-%d %H:%M")}
         gravar_estado(estado)
+    registrar(pid, "criado")
     return pid, segredo, ""
 
 
@@ -144,7 +256,7 @@ def remover_perfil(pid):
         return "O perfil do dono não pode ser removido."
     for (p, m) in list(mesas_abertas):
         if p == pid:
-            fechar_mesa(p, m)
+            fechar_mesa(p, m, "perfil removido")
     with trava:
         estado = ler_estado()
         if estado["perfis"].pop(pid, None) is None:
@@ -445,14 +557,16 @@ def _abrir(pid, mesa, info):
     with trava:
         mesas_abertas[(pid, mesa)] = {"proc": proc, "porta": porta, "chave": chave, "rota": rota, "desde": time.time()}
     print(f"  Aberta: {info['nome']} ({nome_do_perfil(pid)})")
+    registrar(pid, "abriu", mesa)
     return rota, ""
 
 
-def fechar_mesa(pid, mesa):
+def fechar_mesa(pid, mesa, motivo=""):
     with trava:
         m = mesas_abertas.pop((pid, mesa), None)
     if not m:
         return
+    registrar(pid, "fechou", mesa, motivo=motivo)
     if m["proc"].poll() is None:
         m["proc"].kill()
         try:
@@ -469,9 +583,92 @@ def fechar_mesa(pid, mesa):
     print(f"  Fechada: {mesa} ({nome_do_perfil(pid)})")
 
 
+# ---------------------------------------------------------------- o dono vê as mesas dos amigos e encerra a sessão
+
+AUTO_PADRAO = 3                # horas parada até o menu encerrar sozinho a sessão de um amigo (0 = nunca)
+fechar_quando_encerrar = set() # (perfil, mesa): fecha a mesa quando o Narrador terminar o fim da sessão
+
+
+def _pedir_mesa(m, metodo, caminho, corpo=None, timeout=1.5):
+    try:
+        c = http.client.HTTPConnection("127.0.0.1", m["porta"], timeout=timeout)
+        dados = json.dumps(corpo or {}).encode() if metodo == "POST" else None
+        c.request(metodo, caminho, body=dados, headers={"X-Chave": m["chave"], "X-Menu": "1",
+                                                        "Content-Type": "application/json"})
+        r = c.getresponse()
+        d = json.loads(r.read() or b"{}")
+        c.close()
+        return r.status, d
+    except (OSError, ValueError, http.client.HTTPException):
+        return 0, {}
+
+
+def status_mesa(pid, mesa):
+    """{"online", "narrando", "atividade", "pendente", "encerrando", "grupo"} da mesa aberta, ou None."""
+    m = mesa_viva(pid, mesa)
+    if not m:
+        return None
+    st, d = _pedir_mesa(m, "GET", "/api/modo", timeout=0.8)
+    s = d.get("status") if st == 200 else None
+    if isinstance(s, dict):
+        s["parada_seg"] = int(time.time() - max(s.get("atividade") or 0, m["desde"]))
+    return s
+
+
+def encerrar_sessao_de(pid, mesa, fechar=False, motivo=""):
+    """O Narrador da mesa faz o fim da sessão (resumo, experiência, gancho). fechar: fecha a mesa depois.
+    Devolve (situação, erro): "encerrando", "nada" (não havia sessão em andamento) ou "fechada"."""
+    m = mesa_viva(pid, mesa)
+    if not m:
+        return "", "Esta mesa não está aberta."
+    st, d = _pedir_mesa(m, "POST", "/api/menu-encerrar", timeout=5)
+    if st != 200:
+        return "", d.get("erro") or "A mesa não respondeu."
+    if d.get("situacao") == "nada" and fechar:
+        fechar_mesa(pid, mesa, motivo or "pelo anfitrião (não havia sessão em andamento)")
+        return "fechada", ""
+    if d.get("situacao") == "encerrando":
+        registrar(pid, "encerrou", mesa, motivo=motivo or "pelo anfitrião")
+    if fechar:
+        with trava:
+            fechar_quando_encerrar.add((pid, mesa))
+    return d.get("situacao", ""), ""
+
+
+def vigiar_mesas():
+    """A cada minuto: fecha as mesas cujo fim de sessão (pedido pelo menu) terminou e encerra sozinho a sessão
+    de quem deixou a mesa parada por horas (só a dos amigos: as mesas do dono, ele mesmo fecha)."""
+    while True:
+        time.sleep(20)
+        try:
+            conferir_presenca()
+            horas = ler_estado().get("auto_encerrar_horas", AUTO_PADRAO)
+            for pid, mesa in list(mesas_abertas):
+                s = status_mesa(pid, mesa)
+                if s is None:
+                    if not mesa_viva(pid, mesa):
+                        fechar_quando_encerrar.discard((pid, mesa))
+                    continue
+                if (pid, mesa) in fechar_quando_encerrar:
+                    if not s["encerrando"] and not s["narrando"]:
+                        fechar_quando_encerrar.discard((pid, mesa))
+                        fechar_mesa(pid, mesa, "depois do fim da sessão")
+                        print(f"  Sessão encerrada pelo menu: {mesa} ({nome_do_perfil(pid)})")
+                    continue
+                if pid != DONO and horas and s["parada_seg"] >= horas * 3600 and not s["narrando"] \
+                        and not s["encerrando"]:
+                    print(f"  {mesa} de {nome_do_perfil(pid)} parada há {horas} h: encerrando a sessão e fechando")
+                    encerrar_sessao_de(pid, mesa, fechar=True, motivo=f"sozinho: a mesa ficou parada {horas} h")
+        except Exception as e:                    # o vigia nunca para
+            print("Aviso (vigia das mesas):", e)
+
+
+
 def fechar_tudo():
+    conferir_presenca(todos=True, motivo="o menu foi fechado no PC")
     for pid, mesa in list(mesas_abertas):
-        fechar_mesa(pid, mesa)
+        fechar_mesa(pid, mesa, "o menu foi fechado no PC")
+    tunel["fechando"] = True
     p = tunel.get("proc")
     if p and p.poll() is None:
         p.kill()
@@ -519,10 +716,44 @@ def endereco_existe(host):
         return False
 
 
-def abrir_tunel():
+TUNEL_FIXO = DADOS / "tunel-fixo.json"     # {"nome", "host"}: túnel nomeado do Cloudflare (endereço que não muda)
+
+
+def abrir_tunel_fixo(exe):
+    """Túnel nomeado (ex.: rpg.seudominio.com): o link de convite e os links pessoais não mudam ao reabrir o menu.
+    Devolve False se não estiver configurado (aí vale o link rápido do trycloudflare)."""
+    try:
+        cfg = json.loads(TUNEL_FIXO.read_text(encoding="utf-8"))
+        nome, host = str(cfg["nome"]), str(cfg["host"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
+    proc = subprocess.Popen([exe, "tunnel", "--no-autoupdate", "run", "--url", f"http://127.0.0.1:{PORTA}", nome],
+                            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL,
+                            creationflags=FLAGS)
+    tunel.update(proc=proc, estado="espera", url="")
+    url = f"https://{host}"
+
+    def ler():
+        no_ar = False
+        for linha in proc.stderr:
+            if not no_ar and b"Registered tunnel connection" in linha:
+                no_ar = True
+                tunel.update(url=url, estado="ok")
+                print(f"  Link público no ar (fixo): {url}")
+        if tunel.get("proc") is proc and not tunel.get("fechando"):   # o túnel fixo caiu: volta para o link rápido
+            print("  O túnel fixo fechou; abrindo o link rápido (trycloudflare).")
+            tunel.update(url="", estado="espera")
+            abrir_tunel(rapido=True)
+    threading.Thread(target=ler, daemon=True).start()
+    return True
+
+
+def abrir_tunel(rapido=False):
     exe = achar_cloudflared()
     if not exe:
         tunel.update(estado="sem-cloudflared", url="")
+        return
+    if not rapido and abrir_tunel_fixo(exe):
         return
     proc = subprocess.Popen([exe, "tunnel", "--no-autoupdate", "--url", f"http://127.0.0.1:{PORTA}"],
                             stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL,
@@ -730,6 +961,19 @@ class Menu(BaseHTTPRequestHandler):
                 return
             self.api_post(caminho, corpo, pid, estado)
             return
+        if caminho == "/acessos":
+            if pid != DONO:
+                self.responder(403, {"erro": "Só o dono da mesa vê o histórico."})
+                return
+            q = dict(urllib.parse.parse_qsl(u.query))
+            alvo = str(q.get("perfil") or "")
+            if alvo not in estado["perfis"]:
+                self.responder(404, {"erro": "Perfil não encontrado."})
+                return
+            conferir_presenca()
+            self.responder(200, {"nome": estado["perfis"][alvo].get("nome", alvo), "criado": estado["perfis"][alvo].get("criado", ""),
+                                 "presenca": resumo_presenca(alvo), "eventos": ler_acessos(alvo)[-3000:][::-1]})
+            return
         if caminho == "/estado":
             if not pid:
                 q = dict(urllib.parse.parse_qsl(u.query))
@@ -741,9 +985,10 @@ class Menu(BaseHTTPRequestHandler):
         self.responder(404, {"erro": "não encontrado"})
 
     def estado_para(self, pid, estado):
+        tocar(pid)
         if pid != DONO:
             p = estado["perfis"].get(pid)
-            if p and p.get("visto", "")[:13] != time.strftime("%Y-%m-%d %H"):
+            if p and p.get("visto", "")[:16] != time.strftime("%Y-%m-%d %H:%M"):
                 with trava:
                     e2 = ler_estado()
                     if pid in e2["perfis"]:
@@ -762,10 +1007,22 @@ class Menu(BaseHTTPRequestHandler):
         if pid == DONO:
             base = base_publica()
             r["convite"] = f"{base}/?convite={estado['chave_convite']}" if base else ""
-            r["perfis"] = [{"id": k, "nome": p.get("nome", k), "visto": p.get("visto", ""),
-                            "link": link_pessoal(k, estado, base),
-                            "abertas": [mesa for (q, mesa) in list(mesas_abertas) if q == k and mesa_viva(q, mesa)]}
-                           for k, p in sorted(estado["perfis"].items(), key=lambda kv: normalizar(kv[1].get("nome")))]
+            r["perfis"] = []
+            for k, p in sorted(estado["perfis"].items(), key=lambda kv: normalizar(kv[1].get("nome"))):
+                abertas = [mesa for (q, mesa) in list(mesas_abertas) if q == k and mesa_viva(q, mesa)]
+                mesas = []
+                visto = p.get("visto", "")
+                for mesa in abertas:
+                    s = status_mesa(k, mesa) or {}
+                    if s.get("online"):
+                        visto = time.strftime("%Y-%m-%d %H:%M")      # com a mesa aberta no aparelho agora
+                    mesas.append({"id": mesa, "online": bool(s.get("online")), "narrando": bool(s.get("narrando")),
+                                  "parada_min": (s.get("parada_seg") or 0) // 60, "pendente": bool(s.get("pendente")),
+                                  "encerrando": bool(s.get("encerrando")) or (k, mesa) in fechar_quando_encerrar,
+                                  "grupo": bool(s.get("grupo")), "online_n": len(s.get("online") or [])})
+                r["perfis"].append({"id": k, "nome": p.get("nome", k), "visto": visto, "presenca": resumo_presenca(k),
+                                    "link": link_pessoal(k, estado, base), "abertas": abertas, "mesas": mesas})
+            r["auto_encerrar_horas"] = estado.get("auto_encerrar_horas", AUTO_PADRAO)
         return r
 
     def api_post(self, caminho, corpo, pid, estado):
@@ -773,13 +1030,27 @@ class Menu(BaseHTTPRequestHandler):
             rota, erro = abrir_mesa(pid, str(corpo.get("mesa") or ""))
             self.responder(400 if erro else 200, {"erro": erro} if erro else {"ok": True, "url": f"/m/{rota}/"})
         elif caminho == "/fechar":
-            fechar_mesa(pid, str(corpo.get("mesa") or ""))
+            fechar_mesa(pid, str(corpo.get("mesa") or ""), "por ele mesmo")
             self.responder(200, {"ok": True})
         elif pid != DONO:
             self.responder(403, {"erro": "Só o dono da mesa pode fazer isso."})
         elif caminho == "/fechar-de":                   # o dono fecha a mesa de um convidado (libera o PC)
-            fechar_mesa(str(corpo.get("perfil") or ""), str(corpo.get("mesa") or ""))
+            fechar_mesa(str(corpo.get("perfil") or ""), str(corpo.get("mesa") or ""), "pelo anfitrião")
             self.responder(200, {"ok": True})
+        elif caminho == "/encerrar-de":                 # o dono encerra a sessão de um amigo (resumo, XP, gancho)
+            situacao, erro = encerrar_sessao_de(str(corpo.get("perfil") or ""), str(corpo.get("mesa") or ""),
+                                                bool(corpo.get("fechar")))
+            self.responder(400 if erro else 200, {"erro": erro} if erro else {"ok": True, "situacao": situacao})
+        elif caminho == "/auto-encerrar":
+            try:
+                horas = max(0, min(24, int(corpo.get("horas", AUTO_PADRAO))))
+            except (TypeError, ValueError):
+                horas = AUTO_PADRAO
+            with trava:
+                e = ler_estado()
+                e["auto_encerrar_horas"] = horas
+                gravar_estado(e)
+            self.responder(200, {"ok": True, "horas": horas})
         elif caminho == "/novo-convite":
             with trava:
                 e = ler_estado()
@@ -819,6 +1090,7 @@ class Menu(BaseHTTPRequestHandler):
                            "text/html; charset=utf-8")
             return
         quem = self.perfil()
+        tocar(quem, mesa, dono_pid)
         aberta = mesa_viva(dono_pid, mesa)
         if not aberta and quem == dono_pid:              # o anfitrião voltou por um favorito: abre de novo
             _, erro = abrir_mesa(dono_pid, mesa)
@@ -928,7 +1200,9 @@ def main():
             webbrowser.open(f"http://127.0.0.1:{PORTA}/")
         return
     servidor.daemon_threads = True
+    preparar_acessos()
     ao_sair_do_windows()
+    threading.Thread(target=vigiar_mesas, daemon=True).start()
     print("MENU DAS MESAS DE RPG (feche esta janela para fechar o menu e todas as mesas abertas por ele)")
     print(f"  Neste PC: http://127.0.0.1:{PORTA}/")
     if "--sem-tunel" not in args:
