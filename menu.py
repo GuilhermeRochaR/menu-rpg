@@ -962,7 +962,11 @@ class Menu(BaseHTTPRequestHandler):
             self.responder(401, pagina_simples("Mesas de RPG", "Para entrar, abra o <b>link de convite</b> que o dono "
                                                "da mesa mandou (ou o seu link pessoal)."), "text/html; charset=utf-8")
             return
-        self.responder(200, PAGINA.read_bytes(), "text/html; charset=utf-8")
+        html = PAGINA.read_text(encoding="utf-8")
+        ico = AQUI / "icone.ico"
+        if ico.exists():             # a data do arquivo no endereço: ícone trocado aparece na aba, sem o antigo guardado
+            html = html.replace('href="/favicon.ico"', f'href="/favicon.ico?v={int(ico.stat().st_mtime)}"', 1)
+        self.responder(200, html.encode("utf-8"), "text/html; charset=utf-8")
 
     def api(self, u):
         caminho = u.path[len("/hub/api"):]
