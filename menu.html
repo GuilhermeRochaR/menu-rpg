@@ -49,6 +49,20 @@ button.mini { font-size: 13px; padding: 4px 10px; }
 .perfil { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; padding: 10px 12px; border: 1px solid var(--linha);
           border-radius: 10px; background: var(--painel2); }
 .perfil .nome { flex: 1; min-width: 160px; }
+.perfil .mesas { flex-basis: 100%; display: flex; flex-direction: column; gap: 6px; }
+.perfil .linha { display: flex; align-items: center; gap: 10px; padding: 7px 8px 7px 12px; border-radius: 8px; background: var(--fundo); }
+.perfil .linha span { flex: 1; min-width: 0; font-size: 14px; }
+.perfil .linha button { flex: none; min-height: 34px; }
+.uso { flex-basis: 100%; display: grid; grid-template-columns: 1fr auto; gap: 3px 10px; font-size: 13px; color: var(--suave); }
+.uso .barra { grid-column: 1 / -1; height: 5px; border-radius: 9px; background: var(--fundo); overflow: hidden; }
+.uso .barra i { display: block; height: 100%; border-radius: 9px; background: var(--ouro); }
+.perfil details { flex-basis: 100%; }
+.perfil summary { cursor: pointer; color: var(--suave); font-size: 13.5px; padding: 4px 0; width: max-content; }
+.perfil summary:hover { color: var(--texto); }
+.perfil details .opcoes { display: flex; flex-wrap: wrap; gap: 8px; padding-top: 6px; }
+.faixas { display: inline-flex; gap: 4px; }
+.faixas button[aria-pressed="true"] { border-color: var(--ouro); color: var(--ouro); }
+:is(button, summary, select, input):focus-visible { outline: 2px solid var(--ouro); outline-offset: 2px; }
 .perfil small { color: var(--fraco); display: block; }
 .perfil small.status { color: var(--texto, #ddd); margin-top: 3px; }
 #autoEncerrar { background: transparent; color: inherit; border: 1px solid var(--linha); border-radius: 6px; padding: 3px 6px; font: inherit; }
@@ -165,15 +179,22 @@ function desenhar() {
   let convidados = "";
   if (dono) {
     const lista = (e.perfis || []).map(p => `
-      <div class="perfil"><div class="nome"><b>${esc(p.nome)}</b>${textoPresenca(p)}
-          ${(p.mesas || []).map(m => `<small class="status">${statusMesa(m)}</small>`).join("")}</div>
-        ${p.link ? `<button type="button" class="mini" data-copiar="${esc(p.link)}" title="O link pessoal dele, para mandar de novo">Copiar link dele</button>` : ""}
-        ${(p.mesas || []).map(m => m.encerrando ? "" : `<button type="button" class="mini" data-encerrar-de="${esc(p.id)}" data-mesa="${esc(m.id)}"
-            title="O Narrador faz o resumo, dá a experiência e anota onde parou; depois a mesa fecha">Encerrar sessão (${esc(m.id)})</button>`).join("")}
-        ${p.abertas.map(m => `<button type="button" class="mini" data-fechar-de="${esc(p.id)}" data-mesa="${esc(m)}" title="Fecha na hora, sem resumo nem experiência (o que já foi narrado fica salvo)">Fechar ${esc(m)}</button>`).join("")}
+      <div class="perfil"><div class="nome"><b>${esc(p.nome)}</b>${textoPresenca(p)}</div>
+        ${p.link ? `<button type="button" class="mini" data-copiar="${esc(p.link)}" title="O link pessoal dele, para mandar de novo">Copiar link</button>` : ""}
         <button type="button" class="mini" data-hist="${esc(p.id)}" title="Quando ele entrou, jogou e saiu">Histórico</button>
-        <button type="button" class="mini" data-novo-link="${esc(p.id)}" title="O link antigo dele para de funcionar">Trocar link</button>
-        <button type="button" class="mini perigo" data-remover="${esc(p.id)}">Remover</button></div>`).join("");
+        ${(p.mesas || []).length ? `<div class="mesas">${p.mesas.map(m => `<div class="linha"><span>${statusMesa(m)}</span>
+          ${m.encerrando ? "" : `<button type="button" class="mini" data-encerrar-de="${esc(p.id)}" data-mesa="${esc(m.id)}" data-pendente="${m.pendente ? 1 : ""}"
+            aria-label="Encerrar ${esc(m.id)} de ${esc(p.nome)}" title="${m.pendente ? "O Narrador faz o resumo, dá a experiência e anota onde parou; depois a mesa fecha" : "Não há sessão em andamento: só fecha a mesa"}">Encerrar</button>`}</div>`).join("")}</div>` : ""}
+        ${linhaUso(p.consumo)}
+        <details data-det="${esc(p.id)}"${detalhesAbertos.has(p.id) ? " open" : ""}><summary>Mais opções</summary><div class="opcoes">
+          ${p.abertas.map(m => `<button type="button" class="mini" data-fechar-de="${esc(p.id)}" data-mesa="${esc(m)}" title="Fecha na hora, sem resumo nem experiência (o que já foi narrado fica salvo)">Fechar ${esc(m)} sem resumo</button>`).join("")}
+          <button type="button" class="mini" data-novo-link="${esc(p.id)}" title="O link antigo dele para de funcionar">Trocar o link</button>
+          <button type="button" class="mini perigo" data-remover="${esc(p.id)}">Remover o perfil</button></div></details></div>`).join("");
+    const temUso = [e.consumo_dono, ...(e.perfis || []).map(p => p.consumo)].some(c => c && c.mes.parte > 0);
+    const painelUso = temUso ? `<p class="aviso" style="display:flex;flex-wrap:wrap;gap:8px;align-items:center">Uso do seu plano do Claude:
+        <span class="faixas" role="group" aria-label="Período">${Object.entries(FAIXAS).map(([k, t]) =>
+          `<button type="button" class="mini" data-faixa="${k}" aria-pressed="${k === faixaUso}">${t}</button>`).join("")}</span>
+        <span>você ficou com ${pct(e.consumo_dono[faixaUso].parte)}. As partes somam tudo o que as mesas gastaram com o Narrador.</span></p>` : "";
     convidados = `<h2>Convidar amigos</h2><div class="painel">
       <p>Mande este link para os amigos que vão <b>testar os jogos</b>. Cada um escolhe um nome e ganha um perfil próprio:
          cria e joga as campanhas dele (solo ou em grupo), convida os amigos dele, e ninguém vê as campanhas e os personagens dos outros
@@ -182,7 +203,7 @@ function desenhar() {
       ${e.convite ? campoLink(e.convite, "Link de convite") : `<p class="aviso">O link de convite aparece aqui quando o link público estiver no ar.</p>`}
       <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">${textoTunel(e.tunel)}
         <button type="button" class="mini" id="novoConvite" title="O link de convite atual para de funcionar (quem já tem perfil continua entrando pelo link pessoal)">Trocar o link de convite</button></div>
-      ${lista ? `<h2 style="margin-top:22px">Perfis dos amigos</h2><div class="perfis">${lista}</div>` : `<p class="aviso">Nenhum amigo entrou ainda.</p>`}
+      ${lista ? `<h2 style="margin-top:22px">Perfis dos amigos</h2>${painelUso}<div class="perfis">${lista}</div>` : `<p class="aviso">Nenhum amigo entrou ainda.</p>`}
       <p class="aviso" style="margin-top:14px">Mesa de amigo parada (sem ninguém jogando) há
         <select id="autoEncerrar">${[[0, "nunca encerrar sozinho"], [1, "1 hora"], [2, "2 horas"], [3, "3 horas"], [6, "6 horas"], [12, "12 horas"]]
           .map(([h, t]) => `<option value="${h}"${h === e.auto_encerrar_horas ? " selected" : ""}>${t}</option>`).join("")}</select>:
@@ -199,6 +220,17 @@ function desenhar() {
       fechar nada. <b>Fechar</b> encerra a mesa (quem estiver jogando nela sai).</p>
     ${meuLink}${convidados}`;
   ligarBotoes();
+}
+const FAIXAS = { hoje: "hoje", semana: "7 dias", mes: "30 dias" };
+const detalhesAbertos = new Set();
+let faixaUso = "semana";
+function pct(n) { return n > 0 && n < 1 ? "menos de 1%" : Math.round(n || 0) + "%"; }
+function linhaUso(c) {
+  if (!c || !c.mes.parte) return "";
+  const f = c[faixaUso], n = f.narracoes;
+  return `<div class="uso"><span>Uso do plano (${FAIXAS[faixaUso]}): <b>${pct(f.parte)}</b></span>
+    <span>${n} ${n === 1 ? "narração" : "narrações"}</span>
+    <div class="barra" aria-hidden="true"><i style="width:${Math.min(100, f.parte)}%"></i></div></div>`;
 }
 function dataBr(h) { return h ? h.slice(8, 10) + "/" + h.slice(5, 7) + " às " + h.slice(11, 16) : ""; }
 function textoPresenca(p) {
@@ -277,7 +309,7 @@ function statusMesa(m) {
 }
 function ligarBotoes() {
   document.querySelectorAll("[data-encerrar-de]").forEach(b => b.onclick = async () => {
-    if (b.dataset.conf !== "1") { b.dataset.conf = "1"; b.textContent = "Encerrar a sessão dele e fechar a mesa?"; return; }
+    if (b.dataset.conf !== "1") { b.dataset.conf = "1"; b.textContent = b.dataset.pendente ? "Resumir e fechar?" : "Fechar a mesa?"; return; }
     b.disabled = true; b.textContent = "Encerrando…";
     const r = await post("/hub/api/encerrar-de", { perfil: b.dataset.encerrarDe, mesa: b.dataset.mesa, fechar: true });
     if (r.erro) $("#erro").textContent = r.erro;
@@ -297,7 +329,10 @@ function ligarBotoes() {
     if (b.dataset.conf !== "1") { b.dataset.conf = "1"; b.textContent = "Fechar mesmo?"; return; }
     b.disabled = true; await post("/hub/api/fechar", { mesa: b.dataset.fechar }); carregar();
   });
+  document.querySelectorAll("[data-det]").forEach(d => d.ontoggle = () => detalhesAbertos[d.open ? "add" : "delete"](d.dataset.det));
+  document.querySelectorAll("[data-faixa]").forEach(b => b.onclick = () => { faixaUso = b.dataset.faixa; desenhar(); });
   document.querySelectorAll("[data-fechar-de]").forEach(b => b.onclick = async () => {
+    if (b.dataset.conf !== "1") { b.dataset.conf = "1"; b.textContent = "Fechar sem o resumo?"; return; }
     b.disabled = true; await post("/hub/api/fechar-de", { perfil: b.dataset.fecharDe, mesa: b.dataset.mesa }); carregar();
   });
   document.querySelectorAll("[data-hist]").forEach(b => b.onclick = () => abrirHistorico(b.dataset.hist));

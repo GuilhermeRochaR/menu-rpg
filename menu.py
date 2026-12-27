@@ -225,6 +225,67 @@ def resumo_presenca(pid):
     return {"online": False, "ultimo": u.get("h", "")[:16] if u else ""}
 
 
+# ------------------------------------------------ consumo: quanto do plano do Claude cada um usou
+# Cada mesa anota uma linha por resposta do Narrador em consumo.log, na pasta de dados dela. O "custo" é o que o Claude
+# Code informa (em dólares da API): no plano ninguém paga isso, mas serve de medida para comparar uns com os outros.
+CONSUMO_DIAS = 30
+_consumo = {}                           # arquivo -> (tamanho, data, linhas dos últimos CONSUMO_DIAS dias)
+
+
+def linhas_consumo(arq):
+    try:
+        st = arq.stat()
+    except OSError:
+        return []
+    marca = (st.st_size, st.st_mtime)
+    if _consumo.get(arq, (None,))[0] != marca:
+        desde = time.strftime("%Y-%m-%d", time.localtime(time.time() - CONSUMO_DIAS * 86400))
+        linhas = []
+        try:
+            for l in arq.read_text(encoding="utf-8").splitlines():
+                try:
+                    r = json.loads(l)
+                    if r["h"] >= desde:
+                        linhas.append((r["h"], float(r.get("custo") or 0), r.get("tipo") == "cena"))
+                except (ValueError, KeyError, TypeError):
+                    continue
+        except OSError:
+            return []
+        _consumo[arq] = (marca, linhas)
+    return _consumo[arq][1]
+
+
+def consumo_de(pid):
+    """{"hoje"/"semana"/"mes": [custo, narrações]} de um perfil, em todas as mesas, e por mesa na semana."""
+    agora = time.time()
+    hoje, semana = time.strftime("%Y-%m-%d"), time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(agora - 7 * 86400))
+    c = {"hoje": [0.0, 0], "semana": [0.0, 0], "mes": [0.0, 0], "mesas": {}}
+    for mesa in ORDEM:
+        base = RPG / mesa if pid == DONO else PERFIS / pid / mesa
+        for h, custo, cena in linhas_consumo(base / "consumo.log"):
+            for faixa, vale in (("hoje", h >= hoje), ("semana", h >= semana), ("mes", True)):
+                if vale:
+                    c[faixa][0] += custo
+                    c[faixa][1] += cena
+            if h >= semana:
+                c["mesas"][mesa] = c["mesas"].get(mesa, 0) + custo
+    return c
+
+
+def consumo_de_todos(estado):
+    """Para o dono: a parte de cada um (em %) no que as mesas usaram hoje, em 7 e em 30 dias."""
+    todos = {pid: consumo_de(pid) for pid in [DONO, *estado["perfis"]]}
+    saida = {}
+    for pid, c in todos.items():
+        d = {}
+        for faixa in ("hoje", "semana", "mes"):
+            total = sum(x[faixa][0] for x in todos.values())
+            d[faixa] = {"parte": round(100 * c[faixa][0] / total, 1) if total else 0, "narracoes": c[faixa][1]}
+        d["mesas"] = [m for m, v in sorted(c["mesas"].items(), key=lambda kv: -kv[1]) if v > 0]
+        saida[pid] = d
+    return saida
+
+
 def criar_perfil(nome, convite):
     """Um amigo entrou pelo link de convite e escolheu um nome. Devolve (id, segredo, erro)."""
     with trava:
@@ -1180,6 +1241,8 @@ class Menu(BaseHTTPRequestHandler):
             base = base_publica()
             r["convite"] = f"{base}/?convite={estado['chave_convite']}" if base else ""
             r["perfis"] = []
+            consumo = consumo_de_todos(estado)
+            r["consumo_dono"] = consumo[DONO]
             for k, p in sorted(estado["perfis"].items(), key=lambda kv: normalizar(kv[1].get("nome"))):
                 abertas = [mesa for (q, mesa) in list(mesas_abertas) if q == k and mesa_viva(q, mesa)]
                 mesas = []
@@ -1193,7 +1256,8 @@ class Menu(BaseHTTPRequestHandler):
                                   "encerrando": bool(s.get("encerrando")) or (k, mesa) in fechar_quando_encerrar,
                                   "grupo": bool(s.get("grupo")), "online_n": len(s.get("online") or [])})
                 r["perfis"].append({"id": k, "nome": p.get("nome", k), "visto": visto, "presenca": resumo_presenca(k),
-                                    "link": link_pessoal(k, estado, base), "abertas": abertas, "mesas": mesas})
+                                    "link": link_pessoal(k, estado, base), "abertas": abertas, "mesas": mesas,
+                                    "consumo": consumo.get(k)})
             r["narrador"] = aviso_narrador()
             r["auto_encerrar_horas"] = estado.get("auto_encerrar_horas", AUTO_PADRAO)
         return r
