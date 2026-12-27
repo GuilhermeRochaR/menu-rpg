@@ -832,6 +832,145 @@ def instalar_tunel():
     threading.Thread(target=rodar, daemon=True).start()
 
 
+# ---------------------------------------------------------------- a versão do Narrador
+# As mesas pedem "sonnet" ao Claude Code deste PC, e é ele que decide qual Sonnet é esse. Um Sonnet mais novo chega
+# numa versão nova do programa. O menu procura essa versão, avisa o dono, e a troca vale para todas as mesas.
+VERSAO_URL = "https://registry.npmjs.org/@anthropic-ai/claude-code/latest"
+PROCURAR_SEG = 6 * 3600                    # de quanto em quanto tempo procura versão nova
+ADIAR_SEG = 7 * 86400                      # "Agora não": quanto tempo fica sem avisar
+narrador = {"versao": "", "nova": "", "modelo": "", "estado": "", "texto": ""}   # estado: "", trocando, ok, erro
+
+
+def achar_claude():
+    exe = shutil.which("claude")
+    oficial = pathlib.Path.home() / ".local/bin/claude.exe"
+    return exe or (str(oficial) if oficial.exists() else "")
+
+
+def rodar_claude(args, entrada="", limite=60):
+    DADOS.mkdir(parents=True, exist_ok=True)
+    r = subprocess.run([achar_claude() or "claude", *args], input=entrada, capture_output=True, text=True,
+                       encoding="utf-8", errors="replace", timeout=limite, creationflags=FLAGS, cwd=str(DADOS))
+    return r.stdout if r.returncode == 0 else ""
+
+
+def _versao(texto):
+    m = re.search(r"\d+\.\d+\.\d+", str(texto or ""))
+    return m.group(0) if m else ""
+
+
+def _mais_nova(a, b):
+    """A versão a é mais nova que a b? (compara número por número: 2.1.10 é mais nova que 2.1.9)"""
+    return bool(a and b) and tuple(map(int, a.split("."))) > tuple(map(int, b.split(".")))
+
+
+def versao_instalada():
+    try:
+        return _versao(rodar_claude(["--version"], limite=30))
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+def versao_publicada():
+    try:
+        with urllib.request.urlopen(VERSAO_URL, timeout=15) as r:
+            return _versao(json.loads(r.read(200_000)).get("version"))
+    except (OSError, ValueError, AttributeError):
+        return ""
+
+
+def nome_do_modelo(codigo):
+    """claude-sonnet-5-6 -> Sonnet 5.6"""
+    m = re.match(r"claude-([a-z]+)-(\d+)(?:-(\d{1,2}))?(?!\d)", str(codigo or ""))
+    return f"{m.group(1).capitalize()} {m.group(2)}" + (f".{m.group(3)}" if m.group(3) else "") if m else ""
+
+
+def perguntar_modelo():
+    """Qual modelo atende por "sonnet" agora: uma pergunta mínima, porque o programa não informa isso de outro jeito."""
+    try:
+        r = json.loads(rodar_claude(["-p", "--output-format", "json", "--model", "sonnet", "--tools", "",
+                                     "--no-session-persistence"], "Responda só: ok", 90))
+        r = r[-1] if isinstance(r, list) else r
+        nomes = [nome_do_modelo(k) for k in (r.get("modelUsage") or {}) if "sonnet" in k]
+        return nomes[0] if nomes and not r.get("is_error") else ""
+    except (OSError, ValueError, AttributeError, subprocess.SubprocessError):
+        return ""
+
+
+def conferir_narrador():
+    """Atualiza a versão instalada, a publicada e o modelo. Devolve False se não conseguiu consultar a internet."""
+    versao = versao_instalada()
+    if not versao:
+        return False
+    guardado = ler_estado().get("narrador") or {}
+    modelo = guardado.get("modelo", "") if guardado.get("versao") == versao else ""
+    if not modelo:                              # só pergunta uma vez por versão
+        modelo = perguntar_modelo()
+        if modelo:
+            with trava:
+                e = ler_estado()
+                e["narrador"] = dict(e.get("narrador") or {}, versao=versao, modelo=modelo)
+                gravar_estado(e)
+    publicada = versao_publicada()
+    narrador.update(versao=versao, modelo=modelo)
+    if publicada:
+        narrador["nova"] = publicada if _mais_nova(publicada, versao) else ""
+    return bool(publicada)
+
+
+def vigiar_narrador():
+    while True:
+        certo = False
+        if narrador["estado"] != "trocando":
+            try:
+                certo = conferir_narrador()
+            except Exception as e:              # nunca derruba o vigia (nem o menu)
+                print(f"  Não consegui conferir a versão do Narrador: {e}")
+        time.sleep(PROCURAR_SEG if certo else 600)
+
+
+def aviso_narrador():
+    """O que o menu mostra ao dono."""
+    adiado = float((ler_estado().get("narrador") or {}).get("adiado_ate") or 0)
+    return {"modelo": narrador["modelo"], "nova": narrador["nova"] if time.time() >= adiado else "",
+            "estado": narrador["estado"], "texto": narrador["texto"]}
+
+
+def trocar_narrador():
+    """O dono mandou trocar: atualiza o Claude Code deste PC. Devolve o erro (ou "") na hora; a troca segue sozinha."""
+    for (pid, mesa) in list(mesas_abertas):     # trocar o programa no meio de uma narração poderia cortá-la
+        if (status_mesa(pid, mesa) or {}).get("narrando"):
+            return f"O Narrador está escrevendo agora em {mesa}. Espere ele terminar e tente de novo."
+    with trava:
+        if narrador["estado"] == "trocando":
+            return ""
+        narrador.update(estado="trocando", texto="")
+    threading.Thread(target=_trocar_narrador, daemon=True).start()
+    return ""
+
+
+def _trocar_narrador():
+    antes, modelo_antes = narrador["versao"], narrador["modelo"]
+    try:
+        rodar_claude(["update"], limite=600)
+        conferir_narrador()
+        depois, modelo = narrador["versao"], narrador["modelo"]
+        if not _mais_nova(depois, antes):
+            narrador.update(estado="erro", texto="A troca não funcionou. O Narrador continua na versão de antes, e as mesas "
+                                                 "funcionam normalmente. Tente de novo mais tarde.")
+        elif not modelo:
+            narrador.update(estado="ok", texto="Programa atualizado, mas não consegui confirmar qual modelo está narrando.")
+        elif modelo_antes and modelo != modelo_antes:
+            narrador.update(estado="ok", texto=f"Pronto: o Narrador passou do {modelo_antes} para o {modelo}, em todas as "
+                                               "mesas que usam o Sonnet, inclusive as dos convidados.")
+        else:
+            narrador.update(estado="ok", texto=f"Programa atualizado. O Narrador continua sendo o {modelo}: "
+                                               "esta versão não trouxe um Sonnet mais novo.")
+    except Exception as e:
+        print(f"  A troca de versão do Narrador falhou: {e}")
+        narrador.update(estado="erro", texto="A troca não funcionou. Tente de novo mais tarde.")
+
+
 def base_publica():
     return tunel["url"] if tunel.get("estado") == "ok" else ""
 
@@ -1055,6 +1194,7 @@ class Menu(BaseHTTPRequestHandler):
                                   "grupo": bool(s.get("grupo")), "online_n": len(s.get("online") or [])})
                 r["perfis"].append({"id": k, "nome": p.get("nome", k), "visto": visto, "presenca": resumo_presenca(k),
                                     "link": link_pessoal(k, estado, base), "abertas": abertas, "mesas": mesas})
+            r["narrador"] = aviso_narrador()
             r["auto_encerrar_horas"] = estado.get("auto_encerrar_horas", AUTO_PADRAO)
         return r
 
@@ -1084,6 +1224,18 @@ class Menu(BaseHTTPRequestHandler):
                 e["auto_encerrar_horas"] = horas
                 gravar_estado(e)
             self.responder(200, {"ok": True, "horas": horas})
+        elif caminho == "/trocar-narrador":
+            erro = trocar_narrador()
+            self.responder(400 if erro else 200, {"erro": erro} if erro else {"ok": True})
+        elif caminho == "/narrador-depois":             # "Agora não" / "Ok": some com o aviso
+            if narrador["estado"] in ("ok", "erro"):
+                narrador.update(estado="", texto="")
+            else:
+                with trava:
+                    e = ler_estado()
+                    e["narrador"] = dict(e.get("narrador") or {}, adiado_ate=time.time() + ADIAR_SEG)
+                    gravar_estado(e)
+            self.responder(200, {"ok": True})
         elif caminho == "/novo-convite":
             with trava:
                 e = ler_estado()
@@ -1236,6 +1388,7 @@ def main():
     preparar_acessos()
     ao_sair_do_windows()
     threading.Thread(target=vigiar_mesas, daemon=True).start()
+    threading.Thread(target=vigiar_narrador, daemon=True).start()
     print("MENU DAS MESAS DE RPG (feche esta janela para fechar o menu e todas as mesas abertas por ele)")
     print(f"  Neste PC: http://127.0.0.1:{PORTA}/")
     if "--sem-tunel" not in args:

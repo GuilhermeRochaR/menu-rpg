@@ -67,6 +67,10 @@ button.mini { font-size: 13px; padding: 4px 10px; }
 #janelaHist .ev { display: flex; gap: 10px; padding: 5px 0; border-bottom: 1px solid #ffffff0a; font-size: 14.5px; }
 #janelaHist .ev .h { font: 13px ui-monospace, Consolas, monospace; color: var(--suave); flex: none; width: 46px; padding-top: 2px; }
 #janelaHist .ev small { display: block; color: var(--fraco); font-size: 12.5px; }
+.narrador { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; border: 1px solid var(--ouro); background: var(--painel);
+            border-radius: 12px; padding: 12px 16px; margin: 0 0 18px; }
+.narrador span { flex: 1; min-width: 220px; font-size: 14.5px; }
+.narrador small { display: block; color: var(--suave); font-size: 13px; }
 .erro { color: #f0a09d; font-size: 14px; min-height: 1.2em; margin-top: 8px; }
 .entrada { max-width: 440px; margin: 12vh auto 0; text-align: center; }
 .entrada input { width: 100%; font: inherit; font-size: 18px; padding: 12px; border-radius: 10px; border: 1px solid var(--linha);
@@ -128,6 +132,19 @@ function telaEntrada(valido, convite) {
   $("#nome").onkeydown = e => { if (e.key === "Enter") ir(); };
 }
 
+/* ---------------- versão nova do Narrador (só o dono vê) */
+function avisoNarrador(n) {
+  if (!n) return "";
+  const caixa = (texto, botoes) => `<div class="narrador" role="status"><span>${texto}</span>${botoes}</div>`;
+  if (n.estado === "trocando") return caixa("Trocando a versão do Narrador…<small>Leva um ou dois minutos. Espere acabar antes de jogar.</small>", "");
+  if (n.estado) return caixa(esc(n.texto), `<button type="button" class="mini" id="narradorDepois">Ok</button>`);
+  if (!n.nova) return "";
+  return caixa(`<b>Há uma versão nova do programa do Narrador.</b> Trocar agora?<small>Ela pode trazer um modelo mais novo${n.modelo ? ` (hoje é o ${esc(n.modelo)})` : ""}.
+      A troca vale para todas as mesas, inclusive as dos convidados.</small>`,
+    `<button type="button" class="mini forte" id="narradorTrocar">Trocar</button>
+     <button type="button" class="mini" id="narradorDepois" title="Avisa de novo daqui a uma semana">Agora não</button>`);
+}
+
 /* ---------------- o menu */
 function desenhar() {
   const e = ESTADO, dono = e.perfil.dono;
@@ -174,7 +191,8 @@ function desenhar() {
   }
   $("#app").innerHTML = `
     <header><h1>MESAS DE RPG<small>Escolha o jogo</small></h1>
-      <div class="quem">${dono ? "<b>Dono da mesa</b>" : `Perfil: <b>${esc(e.perfil.nome)}</b>`}<br>${dono ? "" : textoTunel(e.tunel)}</div></header>
+      <div class="quem">${dono ? "<b>Dono da mesa</b>" + (e.narrador?.modelo ? `<br>Narrador: ${esc(e.narrador.modelo)}` : "") : `Perfil: <b>${esc(e.perfil.nome)}</b>`}<br>${dono ? "" : textoTunel(e.tunel)}</div></header>
+    ${dono ? avisoNarrador(e.narrador) : ""}
     <div class="grade">${jogos}</div>
     <div class="erro" id="erro"></div>
     <p class="aviso">Cada jogo aberto continua rodando quando você volta ao menu (pelo botão <b>☰ Jogos</b> da mesa): dá para trocar de jogo sem
@@ -293,6 +311,14 @@ function ligarBotoes() {
     if (r.erro) $("#erro").textContent = r.erro;
     carregar();
   });
+  const nt = $("#narradorTrocar"), nd = $("#narradorDepois");
+  if (nt) nt.onclick = async () => {
+    nt.disabled = true;
+    const r = await post("/hub/api/trocar-narrador", {});
+    if (r.erro) { $("#erro").textContent = r.erro; nt.disabled = false; return; }
+    carregar();
+  };
+  if (nd) nd.onclick = async () => { nd.disabled = true; await post("/hub/api/narrador-depois", {}); carregar(); };
   const nc = $("#novoConvite");
   if (nc) nc.onclick = async () => {
     if (nc.dataset.conf !== "1") { nc.dataset.conf = "1"; nc.textContent = "O link atual para de valer. Trocar?"; return; }
