@@ -33,7 +33,10 @@ button.mini { font-size: 13px; padding: 4px 10px; }
 .jogo::before { content: ""; position: absolute; inset: 0 0 auto 0; height: 4px; background: var(--cor); }
 .jogo::after { content: ""; position: absolute; right: -40px; top: -40px; width: 140px; height: 140px; border-radius: 50%;
                background: radial-gradient(circle, color-mix(in srgb, var(--cor) 35%, transparent), transparent 70%); pointer-events: none; }
-.jogo h3 { margin: 4px 0 0; font-weight: 500; font-size: 21px; letter-spacing: .05em; font-family: var(--fonte); color: var(--cor2); }
+.jogo h3 { margin: 0; font-weight: 500; font-size: 20px; line-height: 1.2; letter-spacing: .03em; font-family: var(--fonte); color: var(--cor2); }
+.jogo .topo { display: flex; align-items: center; gap: 14px; min-height: 72px; }
+.jogo .topo img { flex: none; width: 72px; height: 72px; object-fit: contain; }
+.jogo .topo > div { min-width: 0; }
 .jogo .sub { color: var(--suave); font-size: 13.5px; flex: 1; }
 .jogo .acoes { display: flex; gap: 8px; flex-wrap: wrap; }
 .jogo .acoes button.jogar { flex: 1; background: var(--cor); border-color: var(--cor); color: #fff; font-weight: bold; }
@@ -164,8 +167,11 @@ function desenhar() {
   const e = ESTADO, dono = e.perfil.dono;
   const jogos = e.jogos.map(j => `
     <div class="jogo" style="--cor:${esc(j.cor)};--cor2:${esc(j.cor2)};--fonte:${esc(j.fonte)}">
-      <div>${j.aberta ? `<span class="tag">ABERTA</span>` : ""}${j.grupo ? `<span class="tag grupo">EM GRUPO</span>` : ""}</div>
-      <h3>${esc(j.nome)}</h3>
+      <div class="topo">
+        ${j.icone ? `<img src="/icone/${esc(j.id)}.png?v=${j.icone}" alt="" width="72" height="72">` : ""}
+        <div><h3>${esc(j.nome)}</h3>
+          ${j.aberta || j.grupo ? `<div>${j.aberta ? `<span class="tag">ABERTA</span>` : ""}${j.grupo ? `<span class="tag grupo">EM GRUPO</span>` : ""}</div>` : ""}</div>
+      </div>
       <div class="sub">${esc(j.completo)}</div>
       <div class="acoes">
         <button type="button" class="jogar" data-abrir="${esc(j.id)}">${j.aberta ? "Voltar à mesa" : "Jogar"}</button>

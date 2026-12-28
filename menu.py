@@ -30,6 +30,7 @@ import re
 import secrets
 import shutil
 import socket
+import struct
 import subprocess
 import sys
 import threading
@@ -376,13 +377,33 @@ def listar_mesas():
         except OSError:
             css = ""
         porta = re.search(r"^PORTA\s*=\s*(\d+)", sis, re.M)
-        saida.append({"id": p.name, "nome": _campo(sis, "NOME") or p.name,
+        ico = arquivo_icone(p.name)
+        saida.append({"id": p.name, "icone": int(ico.stat().st_mtime) if ico.exists() else 0, "nome": _campo(sis, "NOME") or p.name,
                       "completo": _campo(sis, "NOME_COMPLETO") or _campo(sis, "NOME") or p.name,
                       "porta_propria": int(porta.group(1)) if porta else 0,
                       "cor": _cor(css, "sangue-vivo", "#a33"), "cor2": _cor(css, "ouro", "#c9a45c"),
                       "fundo": _cor(css, "painel", "#151515"), "fonte": (re.search(r'--titulo\s*:\s*([^;]+);', css)
                                                                       or [None, "Georgia, serif"])[1]})
     return saida
+
+
+def arquivo_icone(mesa):
+    """O mesmo ícone do atalho da área de trabalho."""
+    return RPG / mesa / "ferramentas" / "icone.ico"
+
+
+def icone_png(mesa):
+    """A maior imagem do ícone da mesa, em PNG (b"" se não houver)."""
+    if not mesa_por_id(mesa):
+        return b""
+    try:
+        ico = arquivo_icone(mesa).read_bytes()
+        entradas = [struct.unpack_from("<BBBBHHII", ico, 6 + 16 * i) for i in range(struct.unpack_from("<H", ico, 4)[0])]
+        *_, tamanho, inicio = max(entradas, key=lambda e: e[0] or 256)        # 0 quer dizer 256
+    except (OSError, struct.error, ValueError):
+        return b""
+    png = ico[inicio:inicio + tamanho]
+    return png if png.startswith(b"\x89PNG") else b""
 
 
 def mesa_por_id(mesa):
@@ -1066,7 +1087,8 @@ class Menu(BaseHTTPRequestHandler):
         self.send_response(codigo)
         self.send_header("Content-Type", tipo)
         self.send_header("Content-Length", str(len(dados)))
-        self.send_header("Cache-Control", "no-store")
+        if not any(k == "Cache-Control" for k, _ in cabecalhos):
+            self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Referrer-Policy", "no-referrer")       # os links pessoais têm o segredo na URL
         for k, v in cabecalhos:
@@ -1133,6 +1155,12 @@ class Menu(BaseHTTPRequestHandler):
                 self.api(u)
             elif u.path in ("/", "/index.html"):
                 self.inicio(u)
+            elif re.fullmatch(r"/icone/\w+\.png", u.path):       # a imagem do cartão de cada jogo
+                png = icone_png(u.path[len("/icone/"):-4])
+                if png:                                     # a data vai no endereço: pode ficar guardada no aparelho
+                    self.responder(200, png, "image/png", [("Cache-Control", "public, max-age=2592000")])
+                else:
+                    self.responder(404, {"erro": "sem ícone"})
             elif u.path == "/favicon.ico":
                 ico = AQUI / "icone.ico"
                 if not ico.exists():
