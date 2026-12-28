@@ -312,8 +312,8 @@ function ligarBotoes() {
     if (b.dataset.conf !== "1") { b.dataset.conf = "1"; b.textContent = b.dataset.pendente ? "Resumir e fechar?" : "Fechar a mesa?"; return; }
     b.disabled = true; b.textContent = "Encerrando…";
     const r = await post("/hub/api/encerrar-de", { perfil: b.dataset.encerrarDe, mesa: b.dataset.mesa, fechar: true });
+    b.dataset.conf = ""; await carregar(true);
     if (r.erro) $("#erro").textContent = r.erro;
-    b.dataset.conf = ""; carregar();
   });
   const au = $("#autoEncerrar");
   if (au) au.onchange = async () => { await post("/hub/api/auto-encerrar", { horas: Number(au.value) }); carregar(); };
@@ -322,29 +322,32 @@ function ligarBotoes() {
     if (ocupado) return; ocupado = true;
     document.querySelectorAll("button").forEach(x => x.disabled = true); b.textContent = "Abrindo…";
     const r = await post("/hub/api/abrir", { mesa: b.dataset.abrir });
-    if (r.erro) { ocupado = false; $("#erro").textContent = r.erro; carregar(); return; }
+    if (r.erro) { ocupado = false; await carregar(true); $("#erro").textContent = r.erro; return; }
     location.href = r.url;
   });
   document.querySelectorAll("[data-fechar]").forEach(b => b.onclick = async () => {
     if (b.dataset.conf !== "1") { b.dataset.conf = "1"; b.textContent = "Fechar mesmo?"; return; }
-    b.disabled = true; await post("/hub/api/fechar", { mesa: b.dataset.fechar }); carregar();
+    b.disabled = true; b.textContent = "Fechando…";
+    const r = await post("/hub/api/fechar", { mesa: b.dataset.fechar });
+    b.dataset.conf = ""; await carregar(true);
+    if (r.erro) $("#erro").textContent = r.erro;
   });
   document.querySelectorAll("[data-det]").forEach(d => d.ontoggle = () => detalhesAbertos[d.open ? "add" : "delete"](d.dataset.det));
   document.querySelectorAll("[data-faixa]").forEach(b => b.onclick = () => { faixaUso = b.dataset.faixa; desenhar(); });
   document.querySelectorAll("[data-fechar-de]").forEach(b => b.onclick = async () => {
     if (b.dataset.conf !== "1") { b.dataset.conf = "1"; b.textContent = "Fechar sem o resumo?"; return; }
-    b.disabled = true; await post("/hub/api/fechar-de", { perfil: b.dataset.fecharDe, mesa: b.dataset.mesa }); carregar();
+    b.disabled = true; await post("/hub/api/fechar-de", { perfil: b.dataset.fecharDe, mesa: b.dataset.mesa }); carregar(true);
   });
   document.querySelectorAll("[data-hist]").forEach(b => b.onclick = () => abrirHistorico(b.dataset.hist));
   document.querySelectorAll("[data-novo-link]").forEach(b => b.onclick = async () => {
     if (b.dataset.conf !== "1") { b.dataset.conf = "1"; b.textContent = "O link antigo para. Trocar?"; return; }
-    await post("/hub/api/novo-link", { perfil: b.dataset.novoLink }); carregar();
+    await post("/hub/api/novo-link", { perfil: b.dataset.novoLink }); carregar(true);
   });
   document.querySelectorAll("[data-remover]").forEach(b => b.onclick = async () => {
     if (b.dataset.conf !== "1") { b.dataset.conf = "1"; b.textContent = "Remover? (as campanhas dele vão para a lixeira do menu)"; return; }
     const r = await post("/hub/api/remover-perfil", { perfil: b.dataset.remover });
+    await carregar(true);
     if (r.erro) $("#erro").textContent = r.erro;
-    carregar();
   });
   const nt = $("#narradorTrocar"), nd = $("#narradorDepois");
   if (nt) nt.onclick = async () => {
@@ -357,24 +360,34 @@ function ligarBotoes() {
   const nc = $("#novoConvite");
   if (nc) nc.onclick = async () => {
     if (nc.dataset.conf !== "1") { nc.dataset.conf = "1"; nc.textContent = "O link atual para de valer. Trocar?"; return; }
-    await post("/hub/api/novo-convite", {}); carregar();
+    await post("/hub/api/novo-convite", {}); carregar(true);
   };
   const inst = $("#instalar");
   if (inst) inst.onclick = async () => { inst.disabled = true; await post("/hub/api/instalar-tunel", {}); carregar(); };
 }
 
-async function carregar() {
+/* a página se redesenha quando algo muda. Espera quem está no meio de um "Fechar mesmo?" (some sozinho em 6 s se a pessoa
+   desistir); forcar: acabou de fazer alguma coisa, então mostra o resultado já */
+let desenhado = "", confirmaDesde = 0;
+async function carregar(forcar) {
   const q = new URLSearchParams(location.search);
   let e;
   try { e = await (await fetch("/hub/api/estado" + (q.get("convite") ? "?convite=" + encodeURIComponent(q.get("convite")) : ""))).json(); }
   catch (err) { $("#app").innerHTML = `<p class="aviso">O menu não respondeu. O PC está ligado, com o menu aberto?</p>`; return; }
   if (!e.perfil) { telaEntrada(e.convite_valido, q.get("convite")); return; }
   if (q.get("convite")) history.replaceState(null, "", "/");
-  const mudou = JSON.stringify(e) !== JSON.stringify(ESTADO);
   ESTADO = e;
-  if (mudou && !ocupado && !document.querySelector("[data-conf='1']") && document.activeElement?.id !== "autoEncerrar") desenhar();
+  const agora = JSON.stringify(e);
+  if (!document.querySelector("[data-conf='1']")) confirmaDesde = 0; else confirmaDesde = confirmaDesde || Date.now();
+  const confirmando = confirmaDesde && Date.now() - confirmaDesde < 6000;
+  if (forcar || (!ocupado && !confirmando && (confirmaDesde || agora !== desenhado) && document.activeElement?.id !== "autoEncerrar")) {
+    desenhado = agora; confirmaDesde = 0; desenhar();
+  }
 }
 carregar();
+/* voltar ao menu pelo botão do navegador traz a página como estava ("Abrindo…"): mostra tudo de novo, atualizado */
+addEventListener("pageshow", ev => { if (ev.persisted) { ocupado = false; carregar(true); } });
+document.addEventListener("visibilitychange", () => { if (ESTADO && !document.hidden) carregar(); });
 setInterval(() => { if (ESTADO && !document.hidden) carregar(); }, 5000);
 </script>
 </body>

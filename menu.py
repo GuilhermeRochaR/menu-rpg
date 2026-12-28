@@ -739,7 +739,8 @@ def mesa_viva(pid, mesa):
     with trava:
         m = mesas_abertas.get((pid, mesa))
         if m and m["proc"].poll() is not None:
-            mesas_abertas.pop((pid, mesa), None)      # caiu sozinha
+            mesas_abertas.pop((pid, mesa), None)      # caiu, ou fechou sozinha depois do fim da sessão (sai com 0)
+            registrar(pid, "fechou", mesa, motivo="depois do fim da sessão" if m["proc"].returncode == 0 else "parou sozinha")
             return None
         return m
 
